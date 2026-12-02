@@ -144,7 +144,7 @@ bool Qwen4ExpHotSet::init(ggml_backend_t target, const Qwen4ExpWeights & w, uint
     // Lanes for 1.5x a token's mean hot picks (a lane's output crosses the link whether a pick used it or not; a pick
     // past the token's last lane runs on the expert device). Without a start-up profile: half the picks.
     lanes = stats ? (int) std::ceil(1.5 * share * w.n_expert_used) : w.n_expert_used / 2;
-    lanes = std::clamp(lanes, 1, w.n_expert_used);
+    lanes = qwen4exp_hot_parallel() ? w.n_expert_used : std::clamp(lanes, 1, w.n_expert_used);
     std::fprintf(stderr, "[qwen4exp] hot experts: %d slots per layer (%.2f GiB) on the target, %d lanes, %s\n", slots,
                  (double) per_slot * slots / (1ull << 30), lanes,
                  stats ? "start-up placement, then the served picks" : "filled from the served picks");

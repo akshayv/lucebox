@@ -105,9 +105,10 @@ public:
     // Prompts larger than the whole pool hard-fail; temporary capacity pressure
     // reports busy. Seeds sampling from sampler.seed, including zero. Greedy
     // slots never draw, so their RNG state is intentionally unspecified.
+    // `prefer`: the free slot to take when it is free (else the lowest free one).
     SeqEngine::AdmitResult admit(uint64_t request_id,
                                  const std::vector<int32_t> & prompt,
-                                 const SamplerCfg & sampler);
+                                 const SamplerCfg & sampler, int prefer = -1);
 
     struct PrefillChunk {
         bool ok = false;

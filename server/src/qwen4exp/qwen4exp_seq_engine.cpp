@@ -54,6 +54,7 @@ Qwen4ExpSeqEngine::Qwen4ExpSeqEngine(
       mtp_width_(mtp_width ? mtp_width : &own_mtp_width_),
       mtp_costs_(mtp_costs ? mtp_costs : &own_mtp_costs_),
       lookup_policy_(verify_width == 0 ? lookup_policy : nullptr),
+      warm_(caches_.size()),
       next_inputs_(caches_.size()) {}
 
 Qwen4ExpSeqEngine::~Qwen4ExpSeqEngine() {
@@ -71,6 +72,7 @@ void Qwen4ExpSeqEngine::release_device_state() {
         if (gather.inputs.valid()) gather.inputs.wait();   // a lookahead gather may still read the PLE table
         gather = InputGather{};
     }
+    for (WarmSlot & w : warm_) w = WarmSlot{};
     ggml_backend_synchronize(backend_);
     clear_qwen4exp_batched_decode_workspace(decode_workspace_);
     clear_qwen4exp_batched_decode_workspace(verify_workspace_);
@@ -98,12 +100,84 @@ bool Qwen4ExpSeqEngine::token_is_eos(int32_t token) const {
 SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler) {
-    return admit_cold(request_id, prompt, sampler);
+    const int warm = warm_match(prompt, 0);
+    return admit_cold(request_id, prompt, sampler, warm, warm >= 0 ? (int)warm_[(size_t)warm].tokens.size() : 0);
+}
+
+namespace {
+bool warm_slots_enabled() {
+    static const bool on = [] {
+        const char * v = std::getenv("LUCE_WARM_SLOTS");
+        return v && std::atoi(v) != 0;
+    }();
+    return on;
+}
+} // namespace
+
+int Qwen4ExpSeqEngine::warm_match(const std::vector<int32_t> & prompt, int min_tokens) const {
+    if (!warm_slots_enabled()) return -1;
+    int best = -1;
+    size_t best_len = 0;
+    for (int i = 0; i < slot_count(); ++i) {
+        const std::vector<int32_t> & t = warm_[(size_t)i].tokens;
+        if (slots_.is_active(i) || t.empty() || t.size() < (size_t)std::max(min_tokens, 1) ||
+            t.size() >= prompt.size() || t.size() <= best_len ||
+            !std::equal(t.begin(), t.end(), prompt.begin())) continue;
+        best = i;
+        best_len = t.size();
+    }
+    return best;
+}
+
+// An idle server's request takes slot 0 (the MTP slot) as without warm slots; otherwise the lowest free slot without
+// kept tokens, else the free slot freed longest ago. -1 without warm slots: the slot manager takes the lowest free slot.
+int Qwen4ExpSeqEngine::coldest_free_slot() const {
+    if (!warm_slots_enabled()) return -1;
+    bool idle = true;
+    for (int i = 0; i < slot_count(); ++i) idle = idle && !slots_.is_active(i);
+    if (idle) return 0;
+    int best = -1;
+    for (int i = 0; i < slot_count(); ++i) {
+        if (slots_.is_active(i)) continue;
+        if (warm_[(size_t)i].tokens.empty()) return i;
+        if (best < 0 || warm_[(size_t)i].stamp < warm_[(size_t)best].stamp) best = i;
+    }
+    return best;
+}
+
+// Before the slot's request state goes: its draft layer catches up through the last fed token, whose trunk row
+// becomes the pending row a prefill chunk starts from (as a prompt-end checkpoint holds it). False: the cache is
+// not at a clean step boundary, and the slot is reset as usual.
+bool Qwen4ExpSeqEngine::keep_warm(int slot) {
+    if (!warm_slots_enabled() || !slots_.is_active(slot)) return false;
+    const SeqSlot & s = slots_.slot(slot);
+    Qwen4ExpCache & c = *caches_[(size_t)slot];
+    if (!s.decoding() || !s.staged_tokens.empty() || s.cur_pos <= 0 || c.kvflash || c.cur_pos != s.cur_pos ||
+        s.sample_history.size() < (size_t)s.cur_pos) {
+        std::fprintf(stderr, "[qwen4exp-seq] warm skip slot=%d phase=%d cur=%d cache=%d\n", slot,
+                     (int)s.decoding(), s.cur_pos, c.cur_pos);
+        return false;
+    }
+    if (mtp_capable(slot)) {
+        MtpState & m = mtp_[(size_t)slot];
+        Qwen4ExpMtpPending & p = m.pending;
+        const size_t hd = (size_t)weights_.n_embd * weights_.n_hc;
+        if (!m.live || p.h.size() != (p.tok.size() + 1) * hd || p.pos + (int)p.tok.size() != s.cur_pos - 1) {
+            std::fprintf(stderr, "[qwen4exp-seq] warm skip slot=%d mtp live=%d rows=%zu toks=%zu pos=%d cur=%d\n",
+                         slot, (int)m.live, p.h.size() / std::max<size_t>(hd, 1), p.tok.size(), p.pos, s.cur_pos);
+            return false;
+        }
+        if (!qwen4exp_mtp_catch_up(backend_, weights_, c, p, 0)) return false;
+        ggml_backend_tensor_set(c.mtp_prev_hidden, p.h.data(), 0, hd * sizeof(float));
+        c.mtp_prev_pos = s.cur_pos - 1;
+    }
+    warm_[(size_t)slot].tokens.assign(s.sample_history.begin(), s.sample_history.begin() + s.cur_pos);
+    return true;
 }
 
 SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit_cold(
         uint64_t request_id, const std::vector<int32_t> & prompt,
-        const SamplerCfg & sampler) {
+        const SamplerCfg & sampler, int warm, int warm_tokens) {
     for (int32_t token : prompt) {
         if (token < 0 || token >= weights_.n_vocab) {
             AdmitResult invalid;
@@ -112,8 +186,10 @@ SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit_cold(
             return invalid;
         }
     }
-    AdmitResult result = slots_.admit(request_id, prompt, sampler);
+    AdmitResult result = slots_.admit(request_id, prompt, sampler, warm >= 0 ? warm : coldest_free_slot());
     if (result.status != AdmitResult::Status::admitted) return result;
+    if (result.slot != warm) warm = -1;
+    if (result.slot >= 0 && result.slot < (int)warm_.size()) warm_[(size_t)result.slot] = WarmSlot{};
     if (!backend_ || result.slot < 0 ||
         result.slot >= (int)caches_.size() || !caches_[(size_t)result.slot] ||
         caches_[(size_t)result.slot]->max_ctx < max_context()) {
@@ -129,7 +205,8 @@ SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit_cold(
         result.error = "qwen4exp full-context reservation unavailable";
         return result;
     }
-    reset_qwen4exp_state(backend_, *caches_[(size_t)result.slot]);
+    Qwen4ExpCache & cache = *caches_[(size_t)result.slot];
+    if (warm < 0) reset_qwen4exp_state(backend_, cache);
     ggml_backend_synchronize(backend_);
     prefill_cuts_[(size_t)result.slot].clear();
     if (mtp_capable(result.slot)) {
@@ -141,6 +218,32 @@ SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit_cold(
             mtp_costs_->load(*mtp_width_, m.context);
             mtp_width_->carry_acceptance(QWEN4EXP_MTP_CARRIED_TRIALS);
         }
+    }
+    if (warm >= 0) {
+        if (!slots_.seed_restored_prefix(result.slot, warm_tokens).ok) {
+            reset_qwen4exp_state(backend_, cache);
+            ggml_backend_synchronize(backend_);
+            return result;
+        }
+        // Rows past the kept tokens (rejected drafts) are cleared, as a checkpoint restore leaves them.
+        auto clear_tail = [](ggml_tensor * t, int64_t from_row) {
+            if (!t || from_row < 0 || from_row >= t->ne[1]) return;
+            const size_t row_bytes = (size_t)(t->ne[1] - from_row) * t->nb[1];
+            for (int64_t h = 0; h < t->ne[2]; ++h)
+                ggml_backend_tensor_memset(t, 0, (size_t)h * t->nb[2] + (size_t)from_row * t->nb[1], row_bytes);
+        };
+        for (ggml_tensor * t : cache.attn_k) clear_tail(t, warm_tokens);
+        for (ggml_tensor * t : cache.attn_v) clear_tail(t, warm_tokens);
+        for (ggml_tensor * t : cache.indexer_raw) clear_tail(t, warm_tokens);
+        for (ggml_tensor * t : cache.indexer_k) clear_tail(t, cache.indexer_blocks);
+        clear_tail(cache.mtp_k, std::max(0, warm_tokens - 1));
+        clear_tail(cache.mtp_v, std::max(0, warm_tokens - 1));
+        cache.spec_pos = -1;
+        cache.spec_tokens = 0;
+        ggml_backend_synchronize(backend_);
+        if (cache.remote_backend) ggml_backend_synchronize(cache.remote_backend);
+        std::fprintf(stderr, "[qwen4exp-seq] warm slot=%d tokens=%d of %zu\n", result.slot, warm_tokens,
+                     prompt.size());
     }
     return result;
 }
@@ -210,13 +313,15 @@ bool Qwen4ExpSeqEngine::restore_prefix(int slot, const std::vector<int32_t> & pr
 SeqEngine::AdmitResult Qwen4ExpSeqEngine::admit_with_prefix(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler, const PrefixStorePlan & plan) {
-    AdmitResult result = admit_cold(request_id, prompt, sampler);
+    const int warm = warm_match(prompt, plan.restore.valid() ? plan.restore.tokens : 0);
+    AdmitResult result = admit_cold(request_id, prompt, sampler, warm,
+                                    warm >= 0 ? (int)warm_[(size_t)warm].tokens.size() : 0);
     if (result.status != AdmitResult::Status::admitted) return result;
     const int slot = result.slot;
     slots_.slot(slot).pending_capture = {};
     prefill_cuts_[(size_t)slot] = plan.restore_points;
     std::sort(prefill_cuts_[(size_t)slot].begin(), prefill_cuts_[(size_t)slot].end());
-    if (plan.restore.valid()) {
+    if (plan.restore.valid() && slots_.slot(slot).cur_pos == 0) {
         const auto started = std::chrono::steady_clock::now();
         const bool restored = restore_prefix(slot, prompt, plan.restore, plan.restore_kv);
         const uint64_t elapsed_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -742,7 +847,10 @@ StepPlanLimits Qwen4ExpSeqEngine::step_plan_limits(int decode_rows) const {
     if (decode_rows > 0) {
         const int sequences = std::min(prefill_slots, 1);
         return {sequences, prefill_granule_, sequences * prefill_granule_, prefill_granule_,
-                /*prefill_time_share=*/0.5, /*time_share_prompt_tokens=*/8192};
+                /*prefill_time_share=*/std::getenv("LUCE_PREFILL_TIME_SHARE")
+                    ? std::atof(std::getenv("LUCE_PREFILL_TIME_SHARE")) : 0.5,
+                /*time_share_prompt_tokens=*/std::getenv("LUCE_TIME_SHARE_PROMPT_TOKENS")
+                    ? std::atoi(std::getenv("LUCE_TIME_SHARE_PROMPT_TOKENS")) : 8192};
     }
     return {prefill_slots, prefill_granule_, prefill_slots * prefill_granule_, prefill_granule_};
 }
@@ -995,6 +1103,7 @@ SeqEngine::StepResult Qwen4ExpSeqEngine::step(const StepPlan & plan) {
 
 void Qwen4ExpSeqEngine::retire(int slot) {
     if (slot < 0 || slot >= slot_count()) return;
+    const bool warm = keep_warm(slot);
     MtpState & m = mtp_[(size_t)slot];
     if (m.context > 0) {
         if (m.drafts > 0) {
@@ -1039,6 +1148,9 @@ void Qwen4ExpSeqEngine::retire(int slot) {
     ggml_backend_synchronize(backend_);
     if (slots_.is_active(slot)) slots_.retire(slot);
     prefill_cuts_[(size_t)slot].clear();
+    warm_[(size_t)slot].stamp = ++warm_clock_;
+    if (warm) return;
+    warm_[(size_t)slot].tokens.clear();
     reset_qwen4exp_state(backend_, *caches_[(size_t)slot]);
     ggml_backend_synchronize(backend_);
 }

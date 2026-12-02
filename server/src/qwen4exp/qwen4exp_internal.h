@@ -217,6 +217,13 @@ struct Qwen4ExpWeights {
     int n_vocab               = 0;      // from token_embd.ne[1]
     float rms_eps             = 1e-6f;
     float rope_theta          = 1e7f;
+    // YaRN (LUCE_YARN_FACTOR > 1): positions past the trained context, the rotations of
+    // ggml_rope_multi with these scaling arguments (llama.cpp's values for rope_scaling_type yarn).
+    int   rope_n_ctx_orig     = 0;
+    float rope_freq_scale     = 1.0f;
+    float rope_ext_factor     = 0.0f;
+    float rope_beta_fast      = 0.0f;
+    float rope_beta_slow      = 0.0f;
     int rope_dimension_count  = 64;
     int rope_sections[4]      = {11, 11, 10, 0};
 

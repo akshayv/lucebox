@@ -13,12 +13,20 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 namespace luce::common {
+
+// LUCE_HOT_PARALLEL=1: decode and verify steps sum the hot picks on the target beside the expert device's cold picks
+// (build_moe_route) instead of crossing hot lanes to the expert device.
+inline bool qwen4exp_hot_parallel() {
+    static const bool on = [] { const char * e = std::getenv("LUCE_HOT_PARALLEL"); return e && std::atoi(e) != 0; }();
+    return on;
+}
 
 struct MoeHybridRoutingStats;
 struct Qwen4ExpWeights;

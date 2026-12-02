@@ -106,7 +106,7 @@ bool SeqSlotManager::has_prefill_prompt_at_least(int tokens) const {
 
 SeqEngine::AdmitResult SeqSlotManager::admit(
         uint64_t request_id, const std::vector<int32_t> & prompt,
-        const SamplerCfg & sampler) {
+        const SamplerCfg & sampler, int prefer) {
     using AdmitStatus = SeqEngine::AdmitResult::Status;
     SeqEngine::AdmitResult r;
     // Parked requests already own a response and must resume before new
@@ -142,9 +142,10 @@ SeqEngine::AdmitResult SeqSlotManager::admit(
         return r;
     }
 
-    int slot = -1;
-    for (int i = 0; i < (int)slots_.size(); i++) {
-        if (!slots_[(size_t)i].active()) { slot = i; break; }
+    int slot = prefer >= 0 && prefer < (int)slots_.size() &&
+               !slots_[(size_t)prefer].active() ? prefer : -1;
+    for (int i = 0; slot < 0 && i < (int)slots_.size(); i++) {
+        if (!slots_[(size_t)i].active()) slot = i;
     }
     if (slot < 0) {
         r.status = AdmitStatus::busy;

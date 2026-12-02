@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -115,8 +116,10 @@ public:
             per_sequence,
             std::min(max_prefills_ * per_sequence, total_cap),
             prefill_quantum_,
-            /*prefill_time_share=*/mixed ? 0.5 : 1.0,
-            /*time_share_prompt_tokens=*/8192,
+            /*prefill_time_share=*/mixed ? (std::getenv("LUCE_PREFILL_TIME_SHARE")
+                ? std::atof(std::getenv("LUCE_PREFILL_TIME_SHARE")) : 0.5) : 1.0,
+            /*time_share_prompt_tokens=*/std::getenv("LUCE_TIME_SHARE_PROMPT_TOKENS")
+                ? std::atoi(std::getenv("LUCE_TIME_SHARE_PROMPT_TOKENS")) : 8192,
         };
     }
 

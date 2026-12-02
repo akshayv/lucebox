@@ -155,7 +155,8 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
         // ponytail: recall keeps the indexer at full max_ctx (F32 raw keys, ~max_ctx * 512 B per full-attention layer).
         if (w.indexer_head_size > 0 && ratio > 0 && (kvflash_pool == 0 || recall_queries > 0)) {
             const int64_t max_blocks = (static_cast<int64_t>(max_ctx) + ratio - 1) / ratio;
-            out.indexer_k[i] = ggml_new_tensor_2d(rows, GGML_TYPE_F32,
+            // F16: the indexer score kernel reads F16 keys, so F32 storage meant casting every pooled key per step.
+            out.indexer_k[i] = ggml_new_tensor_2d(rows, std::getenv("LUCE_QSA_KEYS_F32") ? GGML_TYPE_F32 : GGML_TYPE_F16,
                 w.indexer_head_size, max_blocks + 1);
             out.indexer_raw[i] = ggml_new_tensor_2d(rows, GGML_TYPE_F32,
                 w.indexer_head_size, max_ctx);

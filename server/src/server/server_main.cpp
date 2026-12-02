@@ -1327,6 +1327,9 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             return 2;
         }
         bargs.device.max_ctx = meta.context_length;
+        if (const char * e = std::getenv("LUCE_YARN_FACTOR"); e && std::atof(e) > 1.0 &&
+            meta.general_architecture == "qwen4exp")
+            bargs.device.max_ctx = (int) std::min<double>(meta.context_length * std::atof(e), (1 << 24) - 4096);
     }
     if (sconfig.decode_kv_offload_bytes &&
         sconfig.decode_kv_offload_bytes != kAutoKvOffloadBytes && bargs.max_concurrency <= 1) {

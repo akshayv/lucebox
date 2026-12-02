@@ -61,17 +61,22 @@ inline void poison_indexer(Qwen4ExpCache & c) {
 }
 struct SavedIndexer {
     int blocks;
-    std::vector<std::vector<float>> rows;
+    std::vector<std::vector<uint8_t>> rows;
 };
+// Index keys may be F32 or F16 (indexer_k); compare raw elements of the tensor's own type.
+inline float indexer_value(const ggml_tensor * t, const uint8_t * p) {
+    if (t->type == GGML_TYPE_F16) { ggml_fp16_t h; std::memcpy(&h, p, sizeof(h)); return ggml_fp16_to_fp32(h); }
+    float f; std::memcpy(&f, p, sizeof(f)); return f;
+}
 inline SavedIndexer save_indexer(Qwen4ExpCache & c, int end) {
     SavedIndexer saved{c.indexer_blocks, {}};
     for (const auto * tensors : {&c.indexer_raw, &c.indexer_k}) {
         for (auto * t : *tensors) {
             if (!t) continue;
             const int count = tensors == &c.indexer_raw ? end : c.indexer_blocks;
-            saved.rows.emplace_back((size_t) t->ne[0] * count);
+            saved.rows.emplace_back((size_t) t->nb[1] * count);
             auto & row = saved.rows.back();
-            if (!row.empty()) ggml_backend_tensor_get(t, row.data(), 0, row.size() * sizeof(float));
+            if (!row.empty()) ggml_backend_tensor_get(t, row.data(), 0, row.size());
         }
     }
     return saved;
@@ -88,26 +93,25 @@ inline bool equal_indexer(Qwen4ExpCache & c, const SavedIndexer & expected, int 
             if (tensor >= expected.rows.size()) return false;
             const auto & b = expected.rows[tensor++];
             const size_t count = tensors == &c.indexer_raw ? end : c.indexer_blocks;
-            const size_t width = (size_t) t->ne[0];
-            if (b.size() != count * width) return false;
-            std::vector<float> a((size_t) ggml_nelements(t));
-            ggml_backend_tensor_get(t, a.data(), 0, ggml_nbytes(t));
-            for (size_t i = 0; i < b.size(); ++i) {
-                if (!std::isfinite(a[i]) || !std::isfinite(b[i]) ||
-                    std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+            const size_t row_bytes = (size_t) t->nb[1];
+            const size_t esize = ggml_type_size(t->type);
+            if (b.size() != count * row_bytes) return false;
+            std::vector<uint8_t> a(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, a.data(), 0, a.size());
+            for (size_t i = 0; i < b.size(); i += esize) {
+                const float fa = indexer_value(t, &a[i]), fb = indexer_value(t, &b[i]);
+                if (!std::isfinite(fa) || !std::isfinite(fb) || std::memcmp(&a[i], &b[i], esize) != 0) {
                     std::fprintf(stderr, "[indexer] tensor=%zu row=%zu col=%zu solo=%g actual=%g\n",
-                                 tensor - 1, i / width, i % width, b[i], a[i]);
+                                 tensor - 1, i / row_bytes, (i % row_bytes) / esize, fb, fa);
                     return false;
                 }
             }
             // indexer_k's last row is the stable decode graph's permanent scratch row.
-            const size_t checked = tensors == &c.indexer_k ? a.size() - width : a.size();
+            const size_t checked = tensors == &c.indexer_k ? a.size() - row_bytes : a.size();
             for (size_t i = b.size(); i < checked; ++i) {
-                uint32_t bits;
-                std::memcpy(&bits, &a[i], sizeof(bits));
-                if (bits != kIndexerPoisonBits) { // no writes outside the solo prefix
+                if (a[i] != kIndexerPoison) { // no writes outside the solo prefix
                     std::fprintf(stderr, "[indexer] tensor=%zu write outside prefix row=%zu (end=%d blocks=%d)\n",
-                                 tensor - 1, i / width, end, c.indexer_blocks);
+                                 tensor - 1, i / row_bytes, end, c.indexer_blocks);
                     return false;
                 }
             }

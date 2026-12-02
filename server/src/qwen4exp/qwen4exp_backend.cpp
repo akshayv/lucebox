@@ -312,9 +312,14 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     // 2048-row granule halves a live stream's stall behind a long prompt for about 3% of prompt throughput; with the
     // experts on a second GPU it would cost 12%, so that placement keeps one pipeline stream's rows. Split mode: the
     // expert device's MoE id helper bounds a chunk (hot experts only take the memory the largest chunk leaves).
-    const int max_rows = std::min(qwen4exp_max_forward_rows(cache),
+    int max_rows = std::min(qwen4exp_max_forward_rows(cache),
         slots > 1 ? (w.expert_backend ? kQwen4ExpPipelineStreamRows : kQwen4ExpConcurrentGranule)
                   : !w.expert_backend ? kQwen4ExpMaxChunk : kQwen4ExpSplitMaxChunk);
+    // LUCE_QWEN4EXP_MAX_CHUNK: cap the prompt chunk (and the split floor the context fit keeps room for), trading
+    // prompt speed for target memory at very long contexts, where the chunk's indexer scores grow with the context.
+    const char * cap_env = std::getenv("LUCE_QWEN4EXP_MAX_CHUNK");
+    const int chunk_cap = cap_env && std::atoi(cap_env) > 0 ? std::atoi(cap_env) : max_rows;
+    max_rows = std::min(max_rows, chunk_cap);
     struct Plan { size_t graph = 0, ring = 0, host = 0, scratch = 0; };
     std::vector<std::pair<int, Plan>> plans;   // one per probed chunk size
     auto chunk_workspace = [&](int n) {
@@ -349,7 +354,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
             n, graph, slots * (inputs + mask), host, scratch, fixed + workspace, available);
         return workspace;
     };
-    const int floor_rows = w.expert_backend ? kQwen4ExpSplitChunkFloor : 4096;
+    const int floor_rows = std::min(w.expert_backend ? kQwen4ExpSplitChunkFloor : 4096, chunk_cap);
     if (plan) {
         const size_t floor = chunk_workspace(std::min({floor_rows, max_rows, cache.max_ctx}));
         plan->available = available;
@@ -399,8 +404,8 @@ bool Qwen4ExpBackend::init() {
         std::fprintf(stderr, "[qwen4exp] --verify-width must be 0..%d\n", QWEN4EXP_MTP_MAX_VERIFY);
         return false;
     }
-    if (cfg_.max_concurrency < 1 || cfg_.max_concurrency > 4) {
-        std::fprintf(stderr, "[qwen4exp] --max-concurrency must be between 1 and 4\n");
+    if (cfg_.max_concurrency < 1 || cfg_.max_concurrency > kQwen4ExpMaxBatchedSlots) {
+        std::fprintf(stderr, "[qwen4exp] --max-concurrency must be between 1 and %d\n", kQwen4ExpMaxBatchedSlots);
         return false;
     }
     // MTP stays on with concurrent slots: the first slot's cache drafts and
@@ -460,6 +465,10 @@ bool Qwen4ExpBackend::load_target() {
     load_qwen4exp_output_tail(weights_, backend_);
     resolve_indexer_recall();   // before the pool is sized: recall's rows come out of the auto budget
     size_kvflash_pool();
+    // LUCE_QWEN4EXP_REMOTE_LAYERS: start with this many full-attention layers' rows on the expert device, for contexts
+    // whose whole cache would not fit the target even once.
+    if (const char * e = std::getenv("LUCE_QWEN4EXP_REMOTE_LAYERS"); e && weights_.expert_backend)
+        remote_layers_ = std::max(remote_layers_, std::atoi(e));
     if (!create_main_cache()) {
         std::fprintf(stderr, "[qwen4exp] cache creation failed\n");
         return false;
@@ -589,7 +598,7 @@ bool Qwen4ExpBackend::load_target() {
 bool Qwen4ExpBackend::load_hot_experts() {
     if (!weights_.expert_backend || chunk_ <= 0)
         return true;
-    if (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1)
+    if (cfg_.expert_placement_path.empty() || (cfg_.max_concurrency > 1 && !std::getenv("LUCE_HOT_CONCURRENT")))
         return load_qwen4exp_hot_experts(backend_, weights_, std::string(), 0);
     Qwen4ExpChunkPlan room;
     room.rows = chunk_;

@@ -102,8 +102,14 @@ public:
     void reinstate_device_state(int prefill_granule) { prefill_granule_ = std::max(prefill_granule, 1); }
 
 private:
+    // `warm`: a free slot whose cache already holds the prompt's first `warm_tokens` tokens; it continues from there.
     AdmitResult admit_cold(uint64_t request_id, const std::vector<int32_t> & prompt,
-                           const SamplerCfg & sampler);
+                           const SamplerCfg & sampler, int warm = -1, int warm_tokens = 0);
+    // LUCE_WARM_SLOTS: a finished request's slot keeps its cache (prompt and reply) until another request needs the
+    // slot, and its conversation's next turn continues there instead of restoring a prompt-end checkpoint.
+    bool keep_warm(int slot);
+    int warm_match(const std::vector<int32_t> & prompt, int min_tokens) const;
+    int coldest_free_slot() const;
     // `rows`: the deeper checkpoint a state-only `checkpoint` takes its rows from.
     bool restore_prefix(int slot, const std::vector<int32_t> & prompt, PrefixStoreRef checkpoint,
                         PrefixStoreRef rows = {});
@@ -197,6 +203,12 @@ private:
         std::vector<int32_t> tokens, ple_prev;
         std::future<Qwen4ExpInputs> inputs;
     };
+    struct WarmSlot {
+        std::vector<int32_t> tokens;   // the tokens the free slot's cache holds; empty: cold
+        uint64_t stamp = 0;            // when it was freed (LRU among free slots)
+    };
+    std::vector<WarmSlot> warm_;   // per slot
+    uint64_t warm_clock_ = 0;
     std::vector<InputGather> next_inputs_;   // per slot (prompt_inputs); joined first by the destructor
 };
 

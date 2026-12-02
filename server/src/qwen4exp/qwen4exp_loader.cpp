@@ -21,6 +21,8 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <cerrno>
@@ -720,6 +722,15 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
     out.ple_n_heads = static_cast<int>((ple_ng - 1) * ple_hpn);
     out.rope_dimension_count = static_cast<int>(get_u32_or(gctx, P + "rope.dimension_count", 64));
     out.rope_theta = get_f32_or(gctx, P + "rope.freq_base", 1e7f);
+    if (const char * e = std::getenv("LUCE_YARN_FACTOR"); e && std::atof(e) > 1.0) {
+        out.rope_n_ctx_orig = static_cast<int>(get_u32_or(gctx, P + "context_length", 262144));
+        out.rope_freq_scale = 1.0f / static_cast<float>(std::atof(e));
+        out.rope_ext_factor = 1.0f;
+        out.rope_beta_fast = 32.0f;
+        out.rope_beta_slow = 1.0f;
+        std::fprintf(stderr, "[qwen4exp] YaRN: factor %.2f over %d trained positions\n",
+                     1.0f / out.rope_freq_scale, out.rope_n_ctx_orig);
+    }
     out.rms_eps = get_f32_or(gctx, P + "attention.layer_norm_rms_epsilon", 1e-6f);
 
     const std::vector<int32_t> sections = get_i32_array(gctx, P + "rope.dimension_sections");

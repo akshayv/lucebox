@@ -1165,6 +1165,18 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     return true;
 }
 
+// Masked routes (negative ids) are compacted out of the tiles, so no tile writes their rows: clear them, so a masked
+// pick contributes exactly zero downstream (as MMQ, which clears all of dst).
+static __global__ void mmb_zero_masked(const int32_t * __restrict__ ids, const int si1, const int n_used,
+                                       float * __restrict__ D, uint16_t * __restrict__ Dh, const int M) {
+    const int64_t r = blockIdx.x;
+    if (ids[(r / n_used) * si1 + (int) (r % n_used)] >= 0) return;
+    for (int i = threadIdx.x; i < M; i += blockDim.x) {
+        if (D) D[(size_t) r * M + i] = 0.0f;
+        if (Dh) Dh[(size_t) r * M + i] = 0;
+    }
+}
+
 void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
     const int K = (int) src0->ne[0], M = (int) src0->ne[1], E = (int) src0->ne[2];
@@ -1199,6 +1211,8 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
     uint16_t * Dh = (f16_out || ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
     const bool store_f32 = Dh == nullptr;
     dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 127) / 128, nsmall_max);
+    mmb_zero_masked<<<(unsigned) n_rows, 256, 0, stream>>>((const int32_t *) ids->data, si1, n_used,
+                                                         store_f32 ? D : nullptr, Dh, M);
     mmb_dispatch_quant(src0->type, [&](auto tag) {
         constexpr int WT = decltype(tag)::value;
     if (f16_out) {

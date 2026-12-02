@@ -224,7 +224,20 @@ struct Qwen4ExpMoeRoute {
     ggml_tensor * hot    = nullptr;   // [n_lanes, T], the hot lanes' slots on the target (null: no hot lanes)
     ggml_tensor * wsel   = nullptr;   // [n_used, T]
     ggml_tensor * shared = nullptr;   // gated shared expert, [n_embd, T]
+    ggml_tensor * local  = nullptr;   // [n_used, T], prompt chunks with LUCE_HOT_PREFILL: each pick's hot slot on the target, -1 (masked) elsewhere
 };
+
+// LUCE_HOT_PREFILL=1: prompt chunks run their hot picks on the target beside the expert device's other picks (the
+// two partial sums add on the expert device). Bits differ from the all-expert-device prefill. LUCE_HOT_DECODE=0:
+// decode and verify steps keep every pick on the expert device.
+static bool hot_prefill_enabled() {
+    static const bool on = [] { const char * e = std::getenv("LUCE_HOT_PREFILL"); return e && std::atoi(e) != 0; }();
+    return on;
+}
+static bool hot_decode_enabled() {
+    static const bool on = [] { const char * e = std::getenv("LUCE_HOT_DECODE"); return !e || std::atoi(e) != 0; }();
+    return on;
+}
 
 // The trunk layer index of L, or -1 for a layer outside the trunk (the MTP draft layer).
 static int layer_index(const Qwen4ExpLayer & L, const Qwen4ExpWeights & w) {
@@ -296,11 +309,34 @@ static Qwen4ExpMoeRoute build_moe_route(ggml_context * c, ggml_tensor * cur,
     // same as with none, alone or beside other requests. Prompt chunks keep every pick on the expert device, however
     // short: outside the batch-invariant scope a 5- or 8-row MUL_MAT_ID takes other kernels on the two GPUs, and the
     // lanes' bits differ from the expert device's (hot_lanes).
-    if (step_rows && n_tokens <= QWEN4EXP_MTP_MAX_VERIFY && il >= 0 && w.hot && w.hot->lut[(size_t) il]) {
+    if (step_rows && n_tokens <= QWEN4EXP_MTP_MAX_VERIFY && il >= 0 && w.hot && w.hot->lut[(size_t) il] &&
+        qwen4exp_hot_parallel()) {
+        // LUCE_HOT_PARALLEL: the target sums its hot picks into the shared expert while the expert device sums the
+        // others (masked ids give zero rows, so each side's combine over every weight is its partial sum); nothing
+        // crosses to the expert device but its input. Bits differ from the all-expert-device sum.
+        const Qwen4ExpHotSet & h = *w.hot;
+        ggml_tensor * lut = h.lut[(size_t) il];
+        ggml_tensor * picks = ggml_reshape_1d(c, ggml_cont(c, r.sel), ggml_nelements(r.sel));
+        ggml_tensor * local = ggml_reshape_2d(c, ggml_get_rows(c, ggml_reshape_2d(c, lut, 1, lut->ne[0]), picks),
+                                              r.sel->ne[0], r.sel->ne[1]);
+        r.sel = ggml_moe_hot_routes(c, r.sel, lut, h.hist[(size_t) il], (int) r.sel->ne[0], false);
+        ggml_tensor * x3 = ggml_reshape_3d(c, r.xin, w.n_embd, 1, n_tokens);
+        ggml_tensor * dt = moe_experts(c, h.gate[(size_t) il], h.up[(size_t) il], h.down[(size_t) il], x3, local);
+        r.shared = ggml_add(c, r.shared, ggml_ds4_moe_fused_combine_shared(c, dt, r.wsel, nullptr));
+    } else if (step_rows && n_tokens <= QWEN4EXP_MTP_MAX_VERIFY && il >= 0 && w.hot && w.hot->lut[(size_t) il] &&
+               hot_decode_enabled()) {
         // The counts steer which experts the slots hold (Qwen4ExpHotSet::tick).
         r.hot = ggml_moe_hot_routes(c, r.sel, w.hot->lut[(size_t) il], nullptr, w.hot->lanes, true);
         r.sel = ggml_moe_hot_routes(c, r.sel, w.hot->lut[(size_t) il], w.hot->hist[(size_t) il], w.hot->lanes, false);
-    } else if (il >= 0 && w.hot && w.hot->lut[(size_t) il]) {
+    } else if (!step_rows && n_tokens > QWEN4EXP_MTP_MAX_VERIFY && il >= 0 && w.hot && w.hot->lut[(size_t) il] &&
+               hot_prefill_enabled() && w.hot->lanes >= r.sel->ne[0]) {
+        // Every hot pick gets a lane (lanes >= n_used), so the expert device masks exactly the picks the target runs.
+        ggml_tensor * picks = ggml_reshape_1d(c, ggml_cont(c, r.sel), ggml_nelements(r.sel));
+        ggml_tensor * lut = w.hot->lut[(size_t) il];
+        r.local = ggml_reshape_2d(c, ggml_get_rows(c, ggml_reshape_2d(c, lut, 1, lut->ne[0]), picks),
+                                  r.sel->ne[0], r.sel->ne[1]);
+        r.sel = ggml_moe_hot_routes(c, r.sel, w.hot->lut[(size_t) il], w.hot->hist[(size_t) il], w.hot->lanes, false);
+    } else if (il >= 0 && w.hot && w.hot->lut[(size_t) il] && (hot_decode_enabled() || !step_rows)) {
         // A prompt chunk: the same ids, and its picks count, so the slots start moving to the prompt's experts.
         r.sel = ggml_moe_hot_routes(c, r.sel, w.hot->lut[(size_t) il], w.hot->hist[(size_t) il], 0, false);
     }
@@ -360,7 +396,8 @@ static constexpr size_t kSplitPrefetchBytes = (size_t) 56 << 20;
 static void prefetch_next_weights(ggml_context * c, ggml_cgraph * gf, ggml_tensor * after, int il,
                                   const Qwen4ExpWeights & w) {
     const size_t budget = kSplitPrefetchBytes;
-    if (il < 0 || il >= w.n_layer) return;
+    static const bool off = std::getenv("LUCE_NO_PREFETCH_NEXT") != nullptr;
+    if (off || il < 0 || il >= w.n_layer) return;
     std::vector<ggml_tensor *> next;
     if (il + 1 < w.n_layer) {
         const Qwen4ExpLayer & N = w.layers[il + 1];
@@ -413,6 +450,20 @@ static ggml_tensor * moe_join(ggml_context * c, ggml_tensor * routed, ggml_tenso
     return ggml_add(c, routed->type == GGML_TYPE_F32 ? routed : ggml_cast(c, routed, GGML_TYPE_F32), shared);
 }
 
+// The shared expert plus, for a prompt chunk with LUCE_HOT_PREFILL, the target's hot picks (Qwen4ExpMoeRoute::local).
+// Emitted with the join, after the expert device's nodes: the scheduler ends the target's split before the join's
+// wait for the routed sum (late cross-input split), so the hot picks run beside the expert device's.
+static ggml_tensor * moe_shared_part(ggml_context * c, const Qwen4ExpMoeRoute & r, const Qwen4ExpLayer & L,
+                                     const Qwen4ExpWeights & w) {
+    if (!r.local) return r.shared;
+    const Qwen4ExpHotSet & h = *w.hot;
+    const int il = layer_index(L, w);
+    ggml_tensor * xt = r.xin->type == GGML_TYPE_F16 ? ggml_cast(c, r.xin, GGML_TYPE_F32) : r.xin;
+    ggml_tensor * dt = moe_experts(c, h.gate[(size_t) il], h.up[(size_t) il], h.down[(size_t) il],
+                                   ggml_reshape_3d(c, xt, w.n_embd, 1, r.local->ne[1]), r.local);
+    return ggml_add(c, r.shared, ggml_ds4_moe_fused_combine_shared(c, dt, r.wsel, nullptr));
+}
+
 // gf, step_rows: as for build_moe_route.
 ggml_tensor * build_moe(ggml_context * c, ggml_tensor * cur,
                         const Qwen4ExpLayer & L, const Qwen4ExpWeights & w,
@@ -424,7 +475,9 @@ ggml_tensor * build_moe(ggml_context * c, ggml_tensor * cur,
         // The read-ahead (kReadAheadPicks): its nodes come after the target's router, so the scheduler queues them
         // on the expert device behind the previous layer's routed sum and before the wait for this layer's inputs.
         const int il = layer_index(L, w);
-        if (ahead && gf && il > 0 && ahead->x3 && ahead->il == il - 1 && il < (int) w.ahead_router.size() &&
+        static const bool no_read_ahead = std::getenv("LUCE_NO_READ_AHEAD") != nullptr;
+        static const bool no_wake_hold = std::getenv("LUCE_NO_WAKE_HOLD") != nullptr;
+        if (!no_read_ahead && ahead && gf && il > 0 && ahead->x3 && ahead->il == il - 1 && il < (int) w.ahead_router.size() &&
             w.ahead_router[il]) {
             ggml_tensor * logits = ggml_mul_mat(c, w.ahead_router[il], ahead->x3);   // [n_cold, 1, T]
             ggml_tensor * top = ggml_argsort_top_k(c, logits, std::min<int>(kReadAheadPicks, (int) logits->ne[0]));
@@ -435,7 +488,7 @@ ggml_tensor * build_moe(ggml_context * c, ggml_tensor * cur,
             // Then one wave of the expert device sleeps between polls until the target's router of this layer posts
             // (ggml_moe_fused_wake_hold), so the device is awake when the layer's inputs land: an idle Strix wakes
             // slowly (+0.64% split decode). Bounded by kWakeHoldUs in case the post never comes.
-            if (r.wsel && r.wsel->op == GGML_OP_DIV && cur->ne[1] <= QWEN4EXP_MTP_MAX_VERIFY) {
+            if (!no_wake_hold && r.wsel && r.wsel->op == GGML_OP_DIV && cur->ne[1] <= QWEN4EXP_MTP_MAX_VERIFY) {
                 // One post word per layer; layers GGML_MOE_FUSED_WAKE_SLOTS apart never overlap in time.
                 const int slot = il % GGML_MOE_FUSED_WAKE_SLOTS + 1;
                 ggml_backend_cuda_div_wake_post(r.wsel, slot);
@@ -452,7 +505,7 @@ ggml_tensor * build_moe(ggml_context * c, ggml_tensor * cur,
         if (gf) ggml_build_forward_expand(gf, routed);
         // After the target's last node before the join, so the read runs in its wait for the routed sum.
         if (gf) prefetch_next_weights(c, gf, r.shared, il, w);
-        return moe_join(c, routed, r.shared);
+        return moe_join(c, routed, moe_shared_part(c, r, L, w));
     }
     ggml_tensor * sel = nullptr, * wsel = nullptr;
     // One device: the router keeps its place in the graph. Queued ahead of the experts, steps on gfx1151 alone lose
@@ -741,7 +794,7 @@ static ggml_tensor * qsa_pool_norm_rope(ggml_context * c, const Qwen4ExpLayer & 
     pooled = ggml_mul(c, ggml_rms_norm(c, pooled, w.rms_eps), L.indexer_k_norm);
     int sections[4] = { w.rope_sections[0], w.rope_sections[1], w.rope_sections[2], w.rope_sections[3] };
     pooled = ggml_rope_multi(c, ggml_reshape_3d(c, pooled, w.indexer_head_size, 1, n), positions, nullptr,
-        w.rope_dimension_count, sections, GGML_ROPE_TYPE_MROPE, 0, w.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        w.rope_dimension_count, sections, GGML_ROPE_TYPE_MROPE, w.rope_n_ctx_orig, w.rope_theta, w.rope_freq_scale, w.rope_ext_factor, 1.0f, w.rope_beta_fast, w.rope_beta_slow);
     return ggml_reshape_2d(c, pooled, w.indexer_head_size, n);
 }
 
@@ -769,6 +822,7 @@ static ggml_tensor * qsa_pooled_keys(ggml_context * c, ggml_cgraph * gf, const Q
         ggml_tensor * bp_z = ggml_cast(c, ggml_scale(c, bp, 0.0f), GGML_TYPE_I32);
         ggml_tensor * bpos = ggml_concat(c, ggml_concat(c, bp_i, bp_i, 0), ggml_concat(c, bp_i, bp_z, 0), 0);
         fresh = qsa_pool_norm_rope(c, L, w, fresh, bpos);
+        if (fresh->type != indexer_k->type) fresh = ggml_cast(c, fresh, indexer_k->type);
         ggml_build_forward_expand(gf, ggml_cpy(c, fresh,
             ggml_view_2d(c, indexer_k, idim, n_new, indexer_k->nb[1], (size_t) n_pooled * indexer_k->nb[1])));
     }
@@ -833,7 +887,7 @@ static ggml_tensor * qsa_indexer_queries(ggml_context * c, ggml_tensor * cur, co
     qi = ggml_reshape_3d(c, qi, w.indexer_head_size, w.indexer_n_head, T);
     qi = ggml_mul(c, ggml_rms_norm(c, qi, w.rms_eps), L.indexer_q_norm);
     qi = ggml_rope_multi(c, qi, positions, nullptr, w.rope_dimension_count, sections,
-        GGML_ROPE_TYPE_MROPE, 0, w.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        GGML_ROPE_TYPE_MROPE, w.rope_n_ctx_orig, w.rope_theta, w.rope_freq_scale, w.rope_ext_factor, 1.0f, w.rope_beta_fast, w.rope_beta_slow);
     return ggml_is_contiguous(qi) ? qi : ggml_cont(c, qi);
 }
 
@@ -876,7 +930,7 @@ static ggml_tensor * build_qsa_attn(ggml_context * c, ggml_tensor * cur,
         ggml_tensor * keys = pooled->ne[2] == 1 && pooled->nb[1] == ggml_row_size(pooled->type, idim)
             ? ggml_view_2d(c, pooled, idim, nb, pooled->nb[1], 0)
             : ggml_reshape_2d(c, ggml_cont(c, pooled), idim, nb);
-        ggml_tensor * comp16 = ggml_cast(c, keys, GGML_TYPE_F16);
+        ggml_tensor * comp16 = keys->type == GGML_TYPE_F16 ? keys : ggml_cast(c, keys, GGML_TYPE_F16);
         // Every head weighs 1.0: the loaded ones constant, or the same values built in the graph.
         ggml_tensor * hw = qsa_head_weights(c, w, T);
         const bool tokenwise = ws && ws->visibility;
@@ -973,9 +1027,9 @@ static Qwen4ExpAttnQkv attn_qkv(ggml_context * c, const Qwen4ExpLayer & L, const
     int sections[4] = { w.rope_sections[0], w.rope_sections[1],
                         w.rope_sections[2], w.rope_sections[3] };
     r.q = ggml_rope_multi(c, r.q, positions, nullptr, w.rope_dimension_count, sections,
-                          GGML_ROPE_TYPE_MROPE, 0, w.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                          GGML_ROPE_TYPE_MROPE, w.rope_n_ctx_orig, w.rope_theta, w.rope_freq_scale, w.rope_ext_factor, 1.0f, w.rope_beta_fast, w.rope_beta_slow);
     r.k = ggml_rope_multi(c, r.k, positions, nullptr, w.rope_dimension_count, sections,
-                          GGML_ROPE_TYPE_MROPE, 0, w.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                          GGML_ROPE_TYPE_MROPE, w.rope_n_ctx_orig, w.rope_theta, w.rope_freq_scale, w.rope_ext_factor, 1.0f, w.rope_beta_fast, w.rope_beta_slow);
     return r;
 }
 
@@ -1870,7 +1924,8 @@ static int build_pipelined_layers(Qwen4ExpLayerBuilder & lb, int64_t pos0, int64
     ggml_cgraph * gf = lb.gf;
     int pipeline_blocks = lb.cache.indexer_blocks;
     const int64_t r = std::max<int64_t>(1, qsa_ratio(w));
-    const int n_streams = 2;
+    static const int env_streams = [] { const char * e = std::getenv("LUCE_PREFILL_STREAMS"); return e ? std::atoi(e) : 2; }();
+    const int n_streams = (int) std::max<int64_t>(2, std::min<int64_t>(env_streams, T / 256));
     streams.resize(n_streams);
     for (int i = 0; i + 1 < n_streams; ++i) {
         streams[i].T = std::max<int64_t>(256, (T / n_streams) / 256 * 256);
@@ -1941,7 +1996,8 @@ static int build_pipelined_layers(Qwen4ExpLayerBuilder & lb, int64_t pos0, int64
     };
     auto stage_c = [&](Qwen4ExpStream & st, int il) {
         if (st.done) return;
-        st.res_hc = lb.ffn_output(il, moe_join(ctx, st.routed, st.route.shared), st.inject, st.res_hc,
+        st.res_hc = lb.ffn_output(il, moe_join(ctx, st.routed, moe_shared_part(ctx, st.route, w.layers[il], w)),
+                                  st.inject, st.res_hc,
                                   st.layer_T, st.xn_next);
         if (st.xn_next) ggml_build_forward_expand(gf, st.xn_next);
         ggml_build_forward_expand(gf, st.res_hc);
@@ -2350,7 +2406,8 @@ bool qwen4exp_recall_picks(ggml_backend_t backend, const Qwen4ExpWeights & w, Qw
                                                                  nullptr, nb * r, r, pooled, nb), w.indexer_head_size, nb);
         ggml_tensor * qi = ggml_view_3d(bc, cache.recall_q[fi], w.indexer_head_size, w.indexer_n_head, T,
                                         cache.recall_q[fi]->nb[1], cache.recall_q[fi]->nb[2], 0);
-        ggml_tensor * summed = ggml_ds4_indexer_score(bc, qi, qsa_head_weights(bc, w, T), ggml_cast(bc, keys, GGML_TYPE_F16),
+        ggml_tensor * summed = ggml_ds4_indexer_score(bc, qi, qsa_head_weights(bc, w, T),
+                                                      keys->type == GGML_TYPE_F16 ? keys : ggml_cast(bc, keys, GGML_TYPE_F16),
                                                       cache.recall_q_pos0, (int) r);
         ggml_tensor * top = ggml_top_k(bc, summed, budget);   // [budget, T] i32
         ggml_set_output(top);
