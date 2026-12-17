@@ -5471,6 +5471,197 @@ bool ggml_backend_cuda_copy_tensor_async_nowait(ggml_backend_t backend_src, ggml
     return true;
 }
 
+static __global__ void ggml_cuda_cast_f16_to_f32_peer_kernel(
+        const half * __restrict__ src, float * __restrict__ dst, int64_t n) {
+    const int64_t idx = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        const half2 * in = reinterpret_cast<const half2 *>(src + idx);
+        const float2 a = __half22float2(in[0]);
+        const float2 b = __half22float2(in[1]);
+        *reinterpret_cast<float4 *>(dst + idx) = make_float4(a.x, a.y, b.x, b.y);
+    } else {
+        for (int64_t i = idx; i < n && i < idx + 4; ++i) {
+            dst[i] = __half2float(src[i]);
+        }
+    }
+}
+
+// Per-device staging for ggml_backend_cuda_copy_f32_via_f16_nowait: the
+// source's F16 cast and the destination's F16 landing buffer. Each buffer is
+// only reused after the source stream has waited for the previous widen.
+struct ggml_cuda_f16_peer_state {
+    half *       out_buf = nullptr;  // on this device, as a source
+    size_t       out_cap = 0;
+    half *       in_buf = nullptr;   // on this device, as a destination
+    size_t       in_cap = 0;
+    cudaStream_t widen_stream = nullptr;
+    cudaStream_t copy_stream = nullptr;  // as a source, with a done event
+    cudaEvent_t  cast_done = nullptr;
+    cudaEvent_t  copied = nullptr;   // recorded on the source stream that ran the copy
+    bool         copy_pending = false;
+    cudaEvent_t  widened = nullptr;  // recorded on the destination's widen stream
+};
+
+static ggml_cuda_f16_peer_state & ggml_cuda_f16_peer(int device) {
+    static ggml_cuda_f16_peer_state states[GGML_CUDA_MAX_DEVICES];
+    return states[device];
+}
+
+static bool ggml_cuda_f16_peer_grow(int device, half ** buf, size_t * cap, size_t bytes, cudaStream_t users) {
+    if (*cap >= bytes) return true;
+    ggml_cuda_set_device(device);
+    if (*buf) {
+        CUDA_CHECK(cudaStreamSynchronize(users));
+        CUDA_CHECK(cudaFree(*buf));
+        *buf = nullptr;
+        *cap = 0;
+    }
+    if (cudaMalloc(buf, bytes) != cudaSuccess) {
+        *buf = nullptr;
+        return false;
+    }
+    *cap = bytes;
+    return true;
+}
+
+bool ggml_backend_cuda_copy_f32_via_f16_nowait(ggml_backend_t backend_src, ggml_backend_t backend_dst,
+                                               const ggml_tensor * src, ggml_tensor * dst,
+                                               ggml_backend_event_t done) {
+#ifdef GGML_CUDA_NO_PEER_COPY
+    GGML_UNUSED_VARS(backend_src, backend_dst, src, dst, done);
+    return false;
+#else
+    if (!src || !dst || src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_cuda_peer_copy_qualifies(backend_src, backend_dst, src, dst)) {
+        return false;
+    }
+    const int64_t n = ggml_nelements(src);
+    if (n <= 0 || n != ggml_nelements(dst)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx_src = (ggml_backend_cuda_context *) backend_src->context;
+    ggml_backend_cuda_context * ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+#if defined(GGML_USE_HIP)
+    ggml_cuda_flush_peer_copy_batch("f16-peer-copy");
+#endif
+    ggml_cuda_backend_entry(ctx_src);
+    ggml_cuda_f16_peer_state & s = ggml_cuda_f16_peer(ctx_src->device);
+    ggml_cuda_f16_peer_state & d = ggml_cuda_f16_peer(ctx_dst->device);
+    const size_t bytes = (size_t) n * sizeof(half);
+
+    ggml_cuda_set_device(ctx_dst->device);
+    if (!d.widen_stream) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&d.widen_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&d.widened, cudaEventDisableTiming));
+    }
+    ggml_cuda_set_device(ctx_src->device);
+    if (!s.copied) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.copied, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.cast_done, cudaEventDisableTiming));
+    }
+    if (done && !s.copy_stream) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s.copy_stream, cudaStreamNonBlocking));
+    }
+    cudaStream_t stream = ctx_src->stream();
+    if (s.copy_stream && s.out_cap < bytes) {
+        CUDA_CHECK(cudaStreamSynchronize(s.copy_stream));
+    }
+    if (!ggml_cuda_f16_peer_grow(ctx_src->device, &s.out_buf, &s.out_cap, bytes, stream) ||
+        !ggml_cuda_f16_peer_grow(ctx_dst->device, &d.in_buf, &d.in_cap, bytes, d.widen_stream)) {
+        return false;
+    }
+
+    const int64_t n4 = (n + 3) / 4;
+    const int64_t blocks64 = (n4 + 255) / 256;
+    GGML_ASSERT(blocks64 <= INT32_MAX);
+    ggml_cuda_set_device(ctx_src->device);
+    // out_buf is free once the previous copy out of it has run.
+    if (s.copy_pending) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, s.copied, 0));
+    }
+    ggml_cuda_cast_f32_to_f16_side_kernel<<<(int) blocks64, 256, 0, stream>>>(
+        (const float *) src->data, s.out_buf, n);
+    if (done) {
+        // The destination pulls the partial on its widen stream, so neither
+        // the source's compute stream nor its copy engine (which the next
+        // owner's uploads use) waits for the link.
+        CUDA_CHECK(cudaEventRecord(s.cast_done, stream));
+        ggml_cuda_set_device(ctx_dst->device);
+        CUDA_CHECK(cudaStreamWaitEvent(d.widen_stream, s.cast_done, 0));
+        CUDA_CHECK(cudaMemcpyPeerAsync(d.in_buf, ctx_dst->device, s.out_buf, ctx_src->device, bytes, d.widen_stream));
+        ggml_cuda_cast_f16_to_f32_peer_kernel<<<(int) blocks64, 256, 0, d.widen_stream>>>(
+            d.in_buf, (float *) dst->data, n);
+        CUDA_CHECK(cudaEventRecord(d.widened, d.widen_stream));
+        ggml_cuda_set_device(ctx_src->device);
+        CUDA_CHECK(cudaStreamWaitEvent(s.copy_stream, d.widened, 0));
+        CUDA_CHECK(cudaEventRecord(s.copied, s.copy_stream));
+        s.copy_pending = true;
+        CUDA_CHECK(cudaEventRecord((cudaEvent_t) done->context, s.copy_stream));
+        return true;
+    }
+    CUDA_CHECK(cudaMemcpyPeerAsync(d.in_buf, ctx_dst->device, s.out_buf, ctx_src->device, bytes, stream));
+    CUDA_CHECK(cudaEventRecord(s.copied, stream));
+    s.copy_pending = true;
+
+    ggml_cuda_set_device(ctx_dst->device);
+    CUDA_CHECK(cudaStreamWaitEvent(d.widen_stream, s.copied, 0));
+    ggml_cuda_cast_f16_to_f32_peer_kernel<<<(int) blocks64, 256, 0, d.widen_stream>>>(
+        d.in_buf, (float *) dst->data, n);
+    CUDA_CHECK(cudaEventRecord(d.widened, d.widen_stream));
+
+    ggml_cuda_set_device(ctx_src->device);
+    CUDA_CHECK(cudaStreamWaitEvent(stream, d.widened, 0));
+    return true;
+#endif
+}
+
+// F32 peer copy pulled by the destination on its own stream after the
+// source's queued work; `done` (an event on the source device) is recorded
+// once `dst` holds the data. Neither compute stream waits for the link.
+bool ggml_backend_cuda_copy_tensor_pull(ggml_backend_t backend_src, ggml_backend_t backend_dst,
+                                        const ggml_tensor * src, ggml_tensor * dst,
+                                        ggml_backend_event_t done) {
+#ifdef GGML_CUDA_NO_PEER_COPY
+    GGML_UNUSED_VARS(backend_src, backend_dst, src, dst, done);
+    return false;
+#else
+    if (!done || !ggml_cuda_peer_copy_qualifies(backend_src, backend_dst, src, dst)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx_src = (ggml_backend_cuda_context *) backend_src->context;
+    ggml_backend_cuda_context * ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+#if defined(GGML_USE_HIP)
+    ggml_cuda_flush_peer_copy_batch("pull-copy");
+#endif
+    ggml_cuda_backend_entry(ctx_src);
+    ggml_cuda_f16_peer_state & s = ggml_cuda_f16_peer(ctx_src->device);
+    ggml_cuda_f16_peer_state & d = ggml_cuda_f16_peer(ctx_dst->device);
+    ggml_cuda_set_device(ctx_dst->device);
+    if (!d.widen_stream) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&d.widen_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&d.widened, cudaEventDisableTiming));
+    }
+    ggml_cuda_set_device(ctx_src->device);
+    if (!s.copied) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.copied, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.cast_done, cudaEventDisableTiming));
+    }
+    if (!s.copy_stream) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&s.copy_stream, cudaStreamNonBlocking));
+    }
+    CUDA_CHECK(cudaEventRecord(s.cast_done, ctx_src->stream()));
+    ggml_cuda_set_device(ctx_dst->device);
+    CUDA_CHECK(cudaStreamWaitEvent(d.widen_stream, s.cast_done, 0));
+    CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, ctx_dst->device, src->data, ctx_src->device,
+                                   ggml_nbytes(dst), d.widen_stream));
+    CUDA_CHECK(cudaEventRecord(d.widened, d.widen_stream));
+    ggml_cuda_set_device(ctx_src->device);
+    CUDA_CHECK(cudaStreamWaitEvent(s.copy_stream, d.widened, 0));
+    CUDA_CHECK(cudaEventRecord((cudaEvent_t) done->context, s.copy_stream));
+    return true;
+#endif
+}
+
 // Order the compute stream after every side-stream copy queued so far, so
 // it may overwrite their sources.
 void ggml_backend_cuda_join_side_copies(ggml_backend_t backend) {

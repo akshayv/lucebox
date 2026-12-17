@@ -7051,10 +7051,17 @@ struct DeepSeek4LayerRangeCache {
     DeepSeek4PrefillHcPreGraph prefill_hc_pre_graph;
     DeepSeek4PrefillHcPostGraph prefill_hc_post_graph;
     DeepSeek4PrefillHcPostGraph prefill_moe_hc_post_graph;
-    // Second set for odd bands of a pipelined layer-major pass.
-    DeepSeek4PrefillHcPreGraph prefill_hc_pre_graph_alt;
-    DeepSeek4PrefillHcPostGraph prefill_hc_post_graph_alt;
-    DeepSeek4PrefillHcPostGraph prefill_moe_hc_post_graph_alt;
+    // Sets for graph slots 1.. of a pipelined layer-major pass.
+    DeepSeek4PrefillHcPreGraph prefill_hc_pre_graph_alt[DS4_PIPELINE_MAX_SLOTS - 1];
+    DeepSeek4PrefillHcPostGraph prefill_hc_post_graph_alt[DS4_PIPELINE_MAX_SLOTS - 1];
+    DeepSeek4PrefillHcPostGraph prefill_moe_hc_post_graph_alt[DS4_PIPELINE_MAX_SLOTS - 1];
+    void free_alt_prefill_graphs() {
+        for (int i = 0; i < DS4_PIPELINE_MAX_SLOTS - 1; ++i) {
+            prefill_hc_pre_graph_alt[i].free();
+            prefill_hc_post_graph_alt[i].free();
+            prefill_moe_hc_post_graph_alt[i].free();
+        }
+    }
     std::vector<std::vector<DeepSeek4CachedDecodeAttnGraph>> cached_decode_attn_graphs;
     // Byte accounting for cached_decode_attn_graphs (ds4_decode_attn_cache_trim):
     // resident device bytes, the budget fixed when the first graph was cached,
@@ -7099,9 +7106,7 @@ struct DeepSeek4LayerRangeCache {
         prefill_hc_pre_graph.free();
         prefill_hc_post_graph.free();
         prefill_moe_hc_post_graph.free();
-        prefill_hc_pre_graph_alt.free();
-        prefill_hc_post_graph_alt.free();
-        prefill_moe_hc_post_graph_alt.free();
+        free_alt_prefill_graphs();
         for (auto & graph : cached_decode_attn_hc_pre_graphs) {
             graph.free();
         }
@@ -7134,9 +7139,7 @@ struct DeepSeek4LayerRangeCache {
         prefill_hc_pre_graph.free();
         prefill_hc_post_graph.free();
         prefill_moe_hc_post_graph.free();
-        prefill_hc_pre_graph_alt.free();
-        prefill_hc_post_graph_alt.free();
-        prefill_moe_hc_post_graph_alt.free();
+        free_alt_prefill_graphs();
         scratch.clear();
     }
 
@@ -7160,9 +7163,7 @@ struct DeepSeek4LayerRangeCache {
         prefill_hc_pre_graph.free();
         prefill_hc_post_graph.free();
         prefill_moe_hc_post_graph.free();
-        prefill_hc_pre_graph_alt.free();
-        prefill_hc_post_graph_alt.free();
-        prefill_moe_hc_post_graph_alt.free();
+        free_alt_prefill_graphs();
         for (auto & per_layer : cached_decode_attn_graphs) {
             for (auto & graph : per_layer) {
                 graph.free();
@@ -8404,6 +8405,29 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     if (telemetry) {
         telemetry->route_select_us +=
             ds4_elapsed_us(route_select_t0, Ds4TimingClock::now());
+    }
+    // LUCE_DS4_ROUTE_COUNTS=<csv>: prefill route counts per (layer, expert),
+    // rewritten after every 40 layer calls.
+    if (static const char * counts_path = std::getenv("LUCE_DS4_ROUTE_COUNTS"); counts_path && *counts_path) {
+        static std::mutex counts_mu;
+        static std::vector<uint64_t> counts;
+        static unsigned calls = 0;
+        std::lock_guard<std::mutex> lock(counts_mu);
+        counts.resize((size_t) w.n_layer * (size_t) w.n_expert, 0);
+        for (int32_t e : selected) {
+            if (e >= 0 && e < w.n_expert) ++counts[(size_t) layer * (size_t) w.n_expert + (size_t) e];
+        }
+        if (++calls % 40 == 0) {
+            if (FILE * f = std::fopen(counts_path, "w")) {
+                for (int l = 0; l < w.n_layer; ++l) {
+                    for (int e = 0; e < w.n_expert; ++e) {
+                        const uint64_t c = counts[(size_t) l * (size_t) w.n_expert + (size_t) e];
+                        if (c) std::fprintf(f, "%d,%d,%llu\n", l, e, (unsigned long long) c);
+                    }
+                }
+                std::fclose(f);
+            }
+        }
     }
 
     MoeHybridConfig cfg = make_ds4_moe_hybrid_config(w);
@@ -10678,26 +10702,37 @@ struct Ds4PrefillPipelineSlot {
 };
 
 struct Ds4PrefillPipeline {
-    Ds4PrefillPipelineSlot slots[2];
+    Ds4PrefillPipelineSlot slots[DS4_PIPELINE_MAX_SLOTS];
+    int n_slots = 2;
     // Per slot: the staging input on the cold device and the event its cold
     // owner records after copying the partial back.
     ggml_context * ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
-    ggml_backend_event_t events[2] = {nullptr, nullptr};
+    ggml_backend_event_t events[DS4_PIPELINE_MAX_SLOTS] = {};
     unsigned launches = 0;
 
-    bool init(ggml_backend_t cold_backend, int n_embd, int max_rows) {
+    // The pending slot launched last (the cold owner a new one runs behind).
+    Ds4PrefillPipelineSlot * latest_pending() {
+        Ds4PrefillPipelineSlot * last = nullptr;
+        for (int i = 0; i < n_slots; ++i) {
+            if (slots[i].pending && (!last || slots[i].seq > last->seq)) last = &slots[i];
+        }
+        return last;
+    }
+
+    bool init(ggml_backend_t cold_backend, int n_embd, int max_rows, int slot_count) {
+        n_slots = std::max(2, std::min(slot_count, DS4_PIPELINE_MAX_SLOTS));
         ggml_init_params p{};
-        p.mem_size = 3 * ggml_tensor_overhead();
+        p.mem_size = (DS4_PIPELINE_MAX_SLOTS + 1) * ggml_tensor_overhead();
         p.no_alloc = true;
         ctx = ggml_init(p);
         if (!ctx) return false;
-        for (Ds4PrefillPipelineSlot & slot : slots) {
-            slot.cold.input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, max_rows);
+        for (int i = 0; i < n_slots; ++i) {
+            slots[i].cold.input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, max_rows);
         }
         buf = ggml_backend_alloc_ctx_tensors(ctx, cold_backend);
         if (!buf) return false;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < n_slots; ++i) {
             events[i] = ggml_backend_event_new(ggml_backend_get_device(cold_backend));
             if (!events[i]) return false;
             slots[i].cold.done = events[i];
@@ -10741,10 +10776,11 @@ static bool ds4_pipeline_finish(Ds4PrefillPipelineSlot & p, ggml_backend_t backe
 
 // Join every pending slot, older first (on failure: wait them out).
 static bool ds4_pipeline_finish_all(Ds4PrefillPipeline & pipe, ggml_backend_t backend, bool ok) {
-    Ds4PrefillPipelineSlot * order[2] = {&pipe.slots[0], &pipe.slots[1]};
-    if (order[1]->pending && (!order[0]->pending || order[1]->seq < order[0]->seq)) {
-        std::swap(order[0], order[1]);
-    }
+    std::vector<Ds4PrefillPipelineSlot *> order;
+    for (int i = 0; i < pipe.n_slots; ++i) order.push_back(&pipe.slots[i]);
+    std::stable_sort(order.begin(), order.end(), [](const Ds4PrefillPipelineSlot * a, const Ds4PrefillPipelineSlot * b) {
+        return a->pending != b->pending ? a->pending : a->seq < b->seq;
+    });
     for (Ds4PrefillPipelineSlot * slot : order) {
         if (ok) {
             ok = ds4_pipeline_finish(*slot, backend);
@@ -10752,6 +10788,17 @@ static bool ds4_pipeline_finish_all(Ds4PrefillPipeline & pipe, ggml_backend_t ba
             std::string ignored;
             slot->cold.wait(&ignored);
             slot->pending = false;
+        }
+    }
+    // LUCE_MOE_ASYNC_COLD: a joined owner's graph may still be queued on the
+    // cold device; what runs next reuses its arena and staging input.
+    static const bool async_cold = [] {
+        const char * v = std::getenv("LUCE_MOE_ASYNC_COLD");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    if (async_cold) {
+        for (int i = 0; i < pipe.n_slots; ++i) {
+            if (pipe.events[i]) ggml_backend_event_synchronize(pipe.events[i]);
         }
     }
     return ok;
@@ -11177,13 +11224,13 @@ bool deepseek4_step_layer_range(
     auto & cached_decode_ffn_hc_pre_graphs = layer_range_cache.cached_decode_ffn_hc_pre_graphs;
     auto & cached_decode_hc_post_graph = layer_range_cache.cached_decode_hc_post_graph;
     auto & shared_prefill_attn_alloc = layer_range_cache.shared_prefill_attn_alloc;
-    const bool alt_graph_slot = cache.layer_major_band && cache.layer_major_band->graph_slot == 1;
-    auto & prefill_hc_pre_graph = alt_graph_slot ? layer_range_cache.prefill_hc_pre_graph_alt
-                                                 : layer_range_cache.prefill_hc_pre_graph;
-    auto & prefill_hc_post_graph = alt_graph_slot ? layer_range_cache.prefill_hc_post_graph_alt
-                                                  : layer_range_cache.prefill_hc_post_graph;
-    auto & prefill_moe_hc_post_graph = alt_graph_slot ? layer_range_cache.prefill_moe_hc_post_graph_alt
-                                                      : layer_range_cache.prefill_moe_hc_post_graph;
+    const int graph_slot = cache.layer_major_band ? cache.layer_major_band->graph_slot : 0;
+    auto & prefill_hc_pre_graph = graph_slot ? layer_range_cache.prefill_hc_pre_graph_alt[graph_slot - 1]
+                                             : layer_range_cache.prefill_hc_pre_graph;
+    auto & prefill_hc_post_graph = graph_slot ? layer_range_cache.prefill_hc_post_graph_alt[graph_slot - 1]
+                                              : layer_range_cache.prefill_hc_post_graph;
+    auto & prefill_moe_hc_post_graph = graph_slot ? layer_range_cache.prefill_moe_hc_post_graph_alt[graph_slot - 1]
+                                                  : layer_range_cache.prefill_moe_hc_post_graph;
     auto & cached_decode_attn_graphs = layer_range_cache.cached_decode_attn_graphs;
     auto & cached_decode_ffn_graphs = layer_range_cache.cached_decode_ffn_graphs;
     auto & cached_decode_output_graph = layer_range_cache.cached_decode_output_graph;
@@ -12487,13 +12534,18 @@ bool deepseek4_step_layer_range(
                 // overwrite the previous band's routed input once its copy
                 // has run.
                 Ds4PrefillPipelineSlot * slot = pipe ? &pipe->slots[cache.layer_major_band->graph_slot] : nullptr;
-                Ds4PrefillPipelineSlot * other = pipe ? &pipe->slots[1 - cache.layer_major_band->graph_slot] : nullptr;
+                Ds4PrefillPipelineSlot * other = pipe ? pipe->latest_pending() : nullptr;
                 const bool defer_ffn = pipe && ffn_device_join && use_backend_prefill_hc &&
                     cache.layer_major_band->device_residual && !out_logits &&
                     !capture_requested(il) && il + 1 == layer_end;
                 if (pipe) ggml_backend_cuda_join_side_copies(backend);
                 if (pipe && !defer_ffn && !ds4_pipeline_finish_all(*pipe, backend, true)) return false;
-                if (defer_ffn) slot->cold.after = other->pending ? &other->cold : nullptr;
+                if (defer_ffn) {
+                    slot->cold.after = other && other != slot ? &other->cold : nullptr;
+                    const int gs = cache.layer_major_band->graph_slot;
+                    slot->cold.alloc = gs ? &moe_hybrid->prefill_cold_alloc_alt[gs - 1]
+                                          : &moe_hybrid->prefill_cold_alloc;
+                }
                 owner_outputs.defer = defer_ffn ? &slot->cold : nullptr;
                 const bool ffn_eval_ok = eval_ds4_layer_range_hybrid_ffn(
                         backend, w, L, il, n_tokens,
@@ -12977,7 +13029,14 @@ bool deepseek4_prefill_layer_major(
     if (pipelined && run_bands.size() >= 2) {
         int max_rows = 0;
         for (int c : run_bands) max_rows = std::max(max_rows, c);
-        if (pipeline_state.init(moe_hybrid->cold_backend, n_embd, max_rows)) {
+        // A band's previous-layer join sits in the slot it used; it is
+        // joined when that slot comes round again, so slots <= bands.
+        static const int slot_env = [] {
+            const char * v = std::getenv("LUCE_DS4_PIPELINE_SLOTS");
+            return v && *v ? std::atoi(v) : 2;
+        }();
+        const int slot_count = std::min<int>(slot_env, (int) run_bands.size());
+        if (pipeline_state.init(moe_hybrid->cold_backend, n_embd, max_rows, slot_count)) {
             band.pipeline = &pipeline_state;
         } else {
             std::fprintf(stderr, "[deepseek4] pipeline staging allocation failed; bands run in turn\n");
@@ -13004,7 +13063,7 @@ bool deepseek4_prefill_layer_major(
             }
             const int count = run_bands[bi];
             const int pos = kv_start + first;
-            band.graph_slot = band.pipeline ? (int) (pipeline_step++ & 1) : 0;
+            band.graph_slot = band.pipeline ? (int) (pipeline_step++ % (unsigned) band.pipeline->n_slots) : 0;
             cache.engram_tokens = context_before;
             for (int t = std::max(0, first - DeepSeek4EngramTokens::kSize); t < first; ++t) {
                 cache.engram_tokens.put(kv_start + t, token_ids[t]);

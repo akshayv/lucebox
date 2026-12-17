@@ -262,6 +262,9 @@ struct MoeHybridStorage {
     ggml_gallocr_t prefill_route_alloc = nullptr;
     ggml_gallocr_t prefill_hot_alloc = nullptr;
     ggml_gallocr_t prefill_cold_alloc = nullptr;
+    // Pipeline slots 1..3's cold arenas when several slots' cold owners may
+    // be in flight together (LUCE_MOE_ASYNC_COLD).
+    ggml_gallocr_t prefill_cold_alloc_alt[3] = {};
 
     // Persistent mmap for streaming prefill (nullptr if not available).
     // When set, the streaming engine can DMA cold experts directly from here.

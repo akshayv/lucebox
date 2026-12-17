@@ -314,7 +314,9 @@ void MoeHybridStorage::release_graph_caches() {
 }
 
 void MoeHybridStorage::release_prefill_arenas() {
-    for (ggml_gallocr_t * alloc : {&prefill_route_alloc, &prefill_hot_alloc, &prefill_cold_alloc}) {
+    for (ggml_gallocr_t * alloc : {&prefill_route_alloc, &prefill_hot_alloc, &prefill_cold_alloc,
+                                   &prefill_cold_alloc_alt[0], &prefill_cold_alloc_alt[1],
+                                   &prefill_cold_alloc_alt[2]}) {
         if (*alloc) {
             ggml_gallocr_free(*alloc);
             *alloc = nullptr;

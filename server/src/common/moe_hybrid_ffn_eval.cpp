@@ -2899,6 +2899,27 @@ static bool cold_input_first_enabled() {
     return enabled;
 }
 
+// LUCE_MOE_F16_PCIE_OUT=1: the cold owner's prefill output crosses PCIe to
+// the device join as F16 and is widened there, half the bytes of F32.
+static bool f16_pcie_out_enabled() {
+    static const bool enabled = []() {
+        const char * raw = std::getenv("LUCE_MOE_F16_PCIE_OUT");
+        return raw && *raw && std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+// A deferred cold owner returns once its work is queued: no host wait for
+// the graph or for its partial's copy, so the next band's owner is queued
+// behind it while it runs. Needs a cold arena per pipeline slot.
+static bool async_cold_owner_enabled() {
+    static const bool enabled = []() {
+        const char * raw = std::getenv("LUCE_MOE_ASYNC_COLD");
+        return raw && *raw && std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
 static bool batched_peer_copies_enabled() {
     static const bool enabled = env_flag_enabled_with_fallback(
         "GGML_BATCH_PEER_COPIES", "GGML_CUDA_BATCH_PEER_COPIES");
@@ -2938,7 +2959,8 @@ static bool eval_moe_owner_expert_major_batched(
     ggml_backend_t                  device_output_owner = nullptr,
     ggml_gallocr_t *                p_alloc = nullptr,
     const std::function<void()> &   input_ready = {},
-    ggml_backend_event_t            device_output_done = nullptr) {
+    ggml_backend_event_t            device_output_done = nullptr,
+    bool                            queue_only = false) {
     // The secondary (cold) owner: its input comes from, or its output goes
     // to, another device (the input may be staged on its own device first).
     const bool secondary_owner =
@@ -3199,7 +3221,11 @@ static bool eval_moe_owner_expert_major_batched(
         ggml_backend_tensor_set(owner_weights_tensor, owner_weights_vec.data(), 0,
                                 sizeof(float) * owner_weights_vec.size());
 
-        auto status = ggml_backend_graph_compute(backend, gf);
+        // queue_only: the arena is the caller's alone until `device_output_done`.
+        const bool async_out = queue_only && p_alloc && device_output_done &&
+                               device_output && !device_output_local;
+        auto status = async_out ? ggml_backend_graph_compute_async(backend, gf)
+                                : ggml_backend_graph_compute(backend, gf);
         if (status != GGML_STATUS_SUCCESS) {
             if (err) *err = "expert-major grouped mmid graph compute failed";
             if (created_alloc) {
@@ -3212,12 +3238,23 @@ static bool eval_moe_owner_expert_major_batched(
             return false;
         }
 
-        if (device_output && !device_output_local) {
+        if (async_out &&
+            (f16_pcie_out_enabled()
+                 ? ggml_backend_cuda_copy_f32_via_f16_nowait(
+                       backend, device_output_owner, combined_out, device_output, device_output_done)
+                 : ggml_backend_cuda_copy_tensor_pull(
+                       backend, device_output_owner, combined_out, device_output, device_output_done))) {
+            // device_output_done is recorded once the partial has landed.
+        } else if (device_output && !device_output_local) {
+            if (async_out) ggml_backend_synchronize(backend);
             // With a done event the output's owner waits on it when it reads
             // the output, not at an arbitrary point of its stream now.
             if (!device_output_done ||
-                !ggml_backend_cuda_copy_tensor_async_nowait(
-                    backend, device_output_owner, combined_out, device_output)) {
+                !((f16_pcie_out_enabled() &&
+                   ggml_backend_cuda_copy_f32_via_f16_nowait(
+                       backend, device_output_owner, combined_out, device_output, nullptr)) ||
+                  ggml_backend_cuda_copy_tensor_async_nowait(
+                      backend, device_output_owner, combined_out, device_output))) {
                 ggml_backend_tensor_copy_async(
                     backend, device_output_owner, combined_out, device_output);
                 ggml_backend_synchronize(device_output_owner);
@@ -3888,6 +3925,9 @@ bool eval_moe_hybrid_ffn_batched(
         };
         std::shared_ptr<DeferredCold> deferred;
         if (defer) {
+            // A queue-only owner of this slot may still have its graph (which
+            // reads the staging input and its arena) queued on the cold device.
+            if (async_cold_owner_enabled()) ggml_backend_event_synchronize(defer->done);
             deferred = std::make_shared<DeferredCold>();
             ggml_init_params vp{};
             vp.mem_size = 2 * ggml_tensor_overhead();
@@ -3958,8 +3998,10 @@ bool eval_moe_hybrid_ffn_batched(
                 defer->after && defer->after->pending() ? defer->after->future
                                                         : std::shared_future<bool>{};
             ggml_backend_event_t done = defer->done;
+            const bool queue_only = async_cold_owner_enabled() && p_cold_alloc && defer->alloc;
+            ggml_gallocr_t * owner_alloc = queue_only ? defer->alloc : p_cold_alloc;
             defer->future = std::async(std::launch::async,
-                [ctx, st, cold_dst, cold_dst_owner, p_cold_alloc, eager, n_tok, after, done]() {
+                [ctx, st, cold_dst, cold_dst_owner, owner_alloc, eager, n_tok, after, done, queue_only]() {
                     if (after.valid() && !after.get()) {
                         ctx->err = "the preceding cold owner failed";
                         return false;
@@ -3974,7 +4016,7 @@ bool eval_moe_hybrid_ffn_batched(
                             /*cur_host=*/nullptr, ctx->ids.data(), ctx->weights.data(), n_tok,
                             /*include_shared=*/false, ctx->partial, &ctx->err,
                             ctx->input, st->cold_backend, cold_dst, cold_dst_owner,
-                            p_cold_alloc, /*input_ready=*/{}, done);
+                            owner_alloc, /*input_ready=*/{}, done, queue_only);
                     } catch (...) {
                         ctx->err = "deferred cold owner threw";
                         ok = false;

@@ -181,6 +181,25 @@ GGML_BACKEND_API void ggml_backend_cuda_join_side_copies(ggml_backend_t backend)
 GGML_BACKEND_API bool ggml_backend_cuda_copy_tensor_async_nowait(
         ggml_backend_t backend_src, ggml_backend_t backend_dst,
         const struct ggml_tensor * src, struct ggml_tensor * dst);
+// The same contract for an F32 tensor that crosses PCIe as F16: the source
+// casts, the destination widens back on its own convert stream, and the
+// source's compute stream waits for that, so an event recorded on the source
+// afterwards still means `dst` holds the data. With `done` (an event on the
+// source device) the copy runs off the compute stream instead, which does not
+// wait for it, and `done` is recorded once `dst` holds the data. Returns false
+// when it does not apply.
+GGML_BACKEND_API bool ggml_backend_cuda_copy_f32_via_f16_nowait(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        ggml_backend_event_t done);
+// F32 peer copy that the destination pulls after the source's queued work,
+// off both compute streams; `done` (an event on the source device) is
+// recorded once `dst` holds the data. The source must stay unchanged until
+// then. Returns false when it does not apply.
+GGML_BACKEND_API bool ggml_backend_cuda_copy_tensor_pull(
+        ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const struct ggml_tensor * src, struct ggml_tensor * dst,
+        ggml_backend_event_t done);
 
 // conduct allreduce operation between devices
 GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backends, struct ggml_tensor ** tensors, size_t n_backends);

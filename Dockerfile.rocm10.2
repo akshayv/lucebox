@@ -1,0 +1,32 @@
+FROM rocm/dev-ubuntu-26.04:10.2.0-full
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        cmake ninja-build git build-essential python3 ca-certificates libcurl4-openssl-dev pkg-config curl \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV ROCM_PATH=/opt/rocm
+ENV PATH=/opt/rocm/bin:/opt/rocm/lib/llvm/bin:${PATH}
+WORKDIR /src
+COPY server/CMakeLists.txt /src/server/CMakeLists.txt
+COPY server/cmake /src/server/cmake
+COPY server/include /src/server/include
+COPY server/src /src/server/src
+COPY server/test /src/server/test
+COPY server/hip_compat /src/server/hip_compat
+COPY server/deps /src/server/deps
+COPY server/share /src/server/share
+
+RUN cmake -S /src/server -B /src/server/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLUCE_GPU_BACKEND=hip \
+        -DLUCE_HIP_ARCHITECTURES="gfx1151;gfx1201" \
+        -DCMAKE_HIP_ARCHITECTURES="gfx1151;gfx1201" \
+        -DGGML_HIP_GRAPHS=ON \
+        -DLUCE_FA_ALL_QUANTS=OFF \
+        -DLUCE_ENABLE_BSA=OFF \
+    && cmake --build /src/server/build --target luce_server --parallel
+
+COPY share/model_cards /src/share/model_cards
+RUN mkdir -p /src/server/build/share && ln -sf /src/share/model_cards /src/server/share/model_cards
+WORKDIR /src/server
+ENTRYPOINT []

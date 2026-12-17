@@ -48,6 +48,9 @@ namespace luce::common {
 // the raw-cache rounding boundary between them.
 inline constexpr int DS4_NUMERICAL_PREFILL_BAND = 2048;
 inline constexpr int DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS = 10240;
+// Most bands of a pipelined layer-major prefill in flight at once
+// (LUCE_DS4_PIPELINE_SLOTS, default 2).
+inline constexpr int DS4_PIPELINE_MAX_SLOTS = 4;
 // Longest prompt span one layer-major pass covers. The pass keeps each token's
 // HC state and embedding on the host, so this, not the context length, bounds
 // that memory; a longer prompt runs as several passes, each reading the

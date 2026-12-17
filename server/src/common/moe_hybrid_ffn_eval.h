@@ -355,6 +355,9 @@ struct MoeDeferredColdJoin {
     ggml_tensor * input = nullptr;
     ggml_backend_event_t done = nullptr;
     const MoeDeferredColdJoin * after = nullptr;
+    // Optional: this slot's own cold arena, so the owner may return before
+    // its graph has run (LUCE_MOE_ASYNC_COLD).
+    ggml_gallocr_t * alloc = nullptr;
     bool pending() const { return future.valid(); }
     bool wait(std::string * err_out);
 };
