@@ -7489,7 +7489,8 @@ static bool build_prefill_hc_pre_graph(
         int layer_idx,
         bool ffn,
         int n_tokens,
-        bool staggered_pre = false) {
+        bool staggered_pre = false,
+        ggml_tensor * input = nullptr) {
     if (!backend || !fn_f16 || !base || !scale_data || n_tokens <= 0) {
         return false;
     }
@@ -7512,9 +7513,15 @@ static bool build_prefill_hc_pre_graph(
     const int64_t hc_dim = (int64_t)w.n_embd * w.n_hc;
     const int64_t mix_dim = 2 * (int64_t)w.n_hc +
                             (int64_t)w.n_hc * w.n_hc;
-    out.sg.inp_embed = ggml_new_tensor_2d(
-        out.sg.ctx, GGML_TYPE_F32, hc_dim, n_tokens);
-    ggml_set_input(out.sg.inp_embed);
+    // With `input` the graph reads the residual in place (no staging copy).
+    if (input && input->data && input->type == GGML_TYPE_F32 && ggml_is_contiguous(input) &&
+        input->ne[0] == hc_dim && input->ne[1] == n_tokens) {
+        out.sg.inp_embed = ggml_view_2d(out.sg.ctx, input, hc_dim, n_tokens, input->nb[1], 0);
+    } else {
+        out.sg.inp_embed = ggml_new_tensor_2d(
+            out.sg.ctx, GGML_TYPE_F32, hc_dim, n_tokens);
+        ggml_set_input(out.sg.inp_embed);
+    }
 
     ggml_tensor * normed = ggml_rms_norm(
         out.sg.ctx, out.sg.inp_embed, w.hc_eps);
@@ -8119,8 +8126,14 @@ static bool eval_ds4_layer_range_hybrid_ffn(
     // freeing a per-call cold arena takes milliseconds and sits between one
     // part's cold owner and the next, which drive the cold device in turn.
     const bool pipelined_part = device_outputs && device_outputs->defer;
+    // LUCE_MOE_PREFILL_PERSISTENT_MIN_ROWS lowers the 512-row floor, e.g. for
+    // the replay's last rows, which run alone through the upper layers.
+    static const int persistent_min_rows = [] {
+        const char * v = std::getenv("LUCE_MOE_PREFILL_PERSISTENT_MIN_ROWS");
+        return v && *v ? std::max(1, std::atoi(v)) : 512;
+    }();
     const bool persistent_owner_alloc =
-        (n_tokens >= 512 || pipelined_part) && device_ffn_input && persistent_owner_requested;
+        (n_tokens >= persistent_min_rows || pipelined_part) && device_ffn_input && persistent_owner_requested;
     if (persistent_owner_alloc) {
         static bool logged_persistent_owner_alloc = false;
         if (!logged_persistent_owner_alloc) {
@@ -10633,6 +10646,52 @@ bool deepseek4_paged_gathered_step(
 
 // The rows of a layer-major band in its device residual, laid out like `like`
 // (a contiguous F32 [hc_dim, n_tokens] graph tensor). Null when they differ.
+// LUCE_DS4_ASYNC_BAND_COPY: band residual copies on one device are queued on
+// the backend's stream (ordered with its graphs) instead of a blocking copy.
+static void ds4_band_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
+    static const bool async_copy = ds4_env_flag("LUCE_DS4_ASYNC_BAND_COPY");
+    if (async_copy && backend) {
+        ggml_backend_tensor_copy_async(backend, backend, src, dst);
+    } else {
+        ggml_backend_tensor_copy(src, dst);
+    }
+}
+
+// LUCE_DS4_ASYNC_HC: the staggered pre-mix coefficients a layer range carries
+// between sub-blocks ([n_hc] per token), kept on the device so the batched HC
+// graphs and their copies queue on the stream without host round trips.
+static ggml_tensor * ds4_device_prev_pre(ggml_backend_t backend, int n_hc, int n_tokens) {
+    static ggml_context * ctx = nullptr;
+    static ggml_backend_buffer_t buf = nullptr;
+    static ggml_backend_t owner = nullptr;
+    static int64_t cap = 0;
+    const int64_t need = (int64_t) n_hc * n_tokens;
+    if (ctx && (owner != backend || cap < need)) {
+        ggml_backend_synchronize(owner);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ctx = nullptr;
+        buf = nullptr;
+    }
+    if (!ctx) {
+        ggml_init_params params{};
+        params.mem_size = ggml_tensor_overhead() * 2;
+        params.no_alloc = true;
+        ctx = ggml_init(params);
+        if (!ctx) return nullptr;
+        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, need);
+        buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (!buf) {
+            ggml_free(ctx);
+            ctx = nullptr;
+            return nullptr;
+        }
+        owner = backend;
+        cap = need;
+    }
+    return ggml_get_first_tensor(ctx);
+}
+
 static ggml_tensor * ds4_band_residual_view(ggml_context * ctx,
                                              const DeepSeek4LayerMajorBand & band,
                                              const ggml_tensor * like) {
@@ -10709,6 +10768,7 @@ struct Ds4PrefillPipeline {
     ggml_context * ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
     ggml_backend_event_t events[DS4_PIPELINE_MAX_SLOTS] = {};
+    ggml_backend_event_t graph_events[DS4_PIPELINE_MAX_SLOTS] = {};
     unsigned launches = 0;
 
     // The pending slot launched last (the cold owner a new one runs behind).
@@ -10736,11 +10796,15 @@ struct Ds4PrefillPipeline {
             events[i] = ggml_backend_event_new(ggml_backend_get_device(cold_backend));
             if (!events[i]) return false;
             slots[i].cold.done = events[i];
+            graph_events[i] = ggml_backend_event_new(ggml_backend_get_device(cold_backend));
+            if (!graph_events[i]) return false;
+            slots[i].cold.graph_done = graph_events[i];
         }
         return true;
     }
     ~Ds4PrefillPipeline() {
         for (ggml_backend_event_t e : events) if (e) ggml_backend_event_free(e);
+        for (ggml_backend_event_t e : graph_events) if (e) ggml_backend_event_free(e);
         if (buf) ggml_backend_buffer_free(buf);
         if (ctx) ggml_free(ctx);
     }
@@ -10769,7 +10833,7 @@ static bool ds4_pipeline_finish(Ds4PrefillPipelineSlot & p, ggml_backend_t backe
         std::fprintf(stderr, "[deepseek4] pipelined residual view failed layer %d\n", p.layer);
         return false;
     }
-    ggml_backend_tensor_copy(p.post->sg.hidden_states, dst);
+    ds4_band_copy(backend, p.post->sg.hidden_states, dst);
     ggml_free(vctx);
     return true;
 }
@@ -11225,10 +11289,14 @@ bool deepseek4_step_layer_range(
     auto & cached_decode_hc_post_graph = layer_range_cache.cached_decode_hc_post_graph;
     auto & shared_prefill_attn_alloc = layer_range_cache.shared_prefill_attn_alloc;
     const int graph_slot = cache.layer_major_band ? cache.layer_major_band->graph_slot : 0;
-    auto & prefill_hc_pre_graph = graph_slot ? layer_range_cache.prefill_hc_pre_graph_alt[graph_slot - 1]
-                                             : layer_range_cache.prefill_hc_pre_graph;
-    auto & prefill_hc_post_graph = graph_slot ? layer_range_cache.prefill_hc_post_graph_alt[graph_slot - 1]
-                                              : layer_range_cache.prefill_hc_post_graph;
+    // LUCE_DS4_SHARED_HC_GRAPHS: only a slot's owner-join graph outlives its
+    // step; the pre and attention post graphs are shared by every slot.
+    static const bool shared_hc_graphs = ds4_env_flag("LUCE_DS4_SHARED_HC_GRAPHS");
+    const int step_slot = shared_hc_graphs ? 0 : graph_slot;
+    auto & prefill_hc_pre_graph = step_slot ? layer_range_cache.prefill_hc_pre_graph_alt[step_slot - 1]
+                                            : layer_range_cache.prefill_hc_pre_graph;
+    auto & prefill_hc_post_graph = step_slot ? layer_range_cache.prefill_hc_post_graph_alt[step_slot - 1]
+                                             : layer_range_cache.prefill_hc_post_graph;
     auto & prefill_moe_hc_post_graph = graph_slot ? layer_range_cache.prefill_moe_hc_post_graph_alt[graph_slot - 1]
                                                   : layer_range_cache.prefill_moe_hc_post_graph;
     auto & cached_decode_attn_graphs = layer_range_cache.cached_decode_attn_graphs;
@@ -11517,12 +11585,45 @@ bool deepseek4_step_layer_range(
         (prefill_gpu_hc_env ? ds4_env_flag("LUCE_DS4_HYBRID_PREFILL_GPU_HC") : staggered_pre);
     // The device pre graph takes the previous coefficients and hands its own
     // back ([pre | post | comb] split rows) for the next sub-block.
+    static const bool async_hc_env = ds4_env_flag("LUCE_DS4_ASYNC_HC");
+    ggml_tensor * dev_prev_pre =
+        async_hc_env && staggered_pre && use_backend_prefill_hc && ds4_backend_is_hip(backend)
+            ? ds4_device_prev_pre(backend, n_hc, n_tokens) : nullptr;
+    const bool async_hc = dev_prev_pre != nullptr;
+    if (async_hc) {
+        ggml_backend_tensor_set(dev_prev_pre, hc_prev_pre.data(), 0, sizeof(float) * hc_prev_pre.size());
+    }
+    static const bool hc_pre_view = ds4_env_flag("LUCE_DS4_HC_PRE_VIEW");
+    const auto hc_copy = [&](const ggml_tensor * src, ggml_tensor * dst) {
+        if (async_hc) {
+            ggml_backend_tensor_copy_async(backend, backend, src, dst);
+        } else {
+            ggml_backend_tensor_copy(const_cast<ggml_tensor *>(src), dst);
+        }
+    };
+    const auto hc_compute = [&](ggml_cgraph * gf) {
+        return async_hc ? ggml_backend_graph_compute_async(backend, gf)
+                        : ggml_backend_graph_compute(backend, gf);
+    };
     const auto set_prev_hc_pre = [&](DeepSeek4PrefillHcPreGraph & g) {
-        if (staggered_pre) {
+        if (async_hc) {
+            if (!ggml_backend_cuda_copy_2d_async(backend, dev_prev_pre, 0, 0, g.prev_pre, 0, 0,
+                                                 ggml_nbytes(g.prev_pre), 1)) {
+                GGML_ABORT("[deepseek4] device pre-mix carry copy failed");
+            }
+        } else if (staggered_pre) {
             ggml_backend_tensor_set(g.prev_pre, hc_prev_pre.data(), 0, sizeof(float) * hc_prev_pre.size());
         }
     };
     const auto take_own_hc_pre = [&](DeepSeek4PrefillHcPreGraph & g) {
+        if (async_hc) {
+            const size_t row = sizeof(float) * (size_t) n_hc;
+            if (!ggml_backend_cuda_copy_2d_async(backend, g.split, 0, g.split->nb[1], dev_prev_pre, 0, row, row,
+                                                 n_tokens)) {
+                GGML_ABORT("[deepseek4] device pre-mix carry copy failed");
+            }
+            return;
+        }
         if (!staggered_pre) return;
         const int64_t mix_dim = g.split->ne[0];
         std::vector<float> split((size_t) mix_dim * (size_t) n_tokens);
@@ -11552,7 +11653,7 @@ bool deepseek4_step_layer_range(
             ggml_tensor * src = vctx ? ds4_band_residual_view(
                 vctx, *cache.layer_major_band, prefill_hc_post_graph.residual_hc) : nullptr;
             if (src) {
-                ggml_backend_tensor_copy(src, prefill_hc_post_graph.residual_hc);
+                ds4_band_copy(backend, src, prefill_hc_post_graph.residual_hc);
                 from_device = true;
             }
             if (vctx) ggml_free(vctx);
@@ -11560,6 +11661,14 @@ bool deepseek4_step_layer_range(
                 std::fprintf(stderr, "[deepseek4] band residual view mismatch layer %d\n", layer_begin);
                 return false;
             }
+        }
+        // LUCE_DS4_EMBED_ONCE: the first layer's n_hc residual copies are the
+        // token embedding repeated; upload it once and repeat it on the device.
+        static const bool embed_once = ds4_env_flag("LUCE_DS4_EMBED_ONCE");
+        if (!from_device && embed_once && layer_begin == 0 && embed && !embed_points_to_hc_state &&
+            ggml_backend_cuda_set_rows_repeated(backend, embed, sizeof(float) * (size_t) n_embd, n_tokens, n_hc,
+                                                prefill_hc_post_graph.residual_hc)) {
+            from_device = true;
         }
         if (!from_device) {
             ggml_backend_tensor_set(prefill_hc_post_graph.residual_hc,
@@ -11690,7 +11799,8 @@ bool deepseek4_step_layer_range(
                     prefill_hc_pre_graph, backend, w,
                     fused_decode_graph_cache.fn_attn_f16[(size_t)il],
                     L.hc_attn_base, hc_lw.attn.scale_data.data(),
-                    il, /*ffn=*/false, n_tokens, staggered_pre)) {
+                    il, /*ffn=*/false, n_tokens, staggered_pre,
+                    hc_pre_view ? hc_state_backend : nullptr)) {
                 std::fprintf(stderr,
                              "[deepseek4-prefill] batched HC-pre build failed "
                              "layer %d attn\n", il);
@@ -11698,12 +11808,12 @@ bool deepseek4_step_layer_range(
             }
             if (telemetry) telemetry->hc_pre_build_us += ds4_elapsed_us(
                 hc_pre_attn_build_t0, Ds4TimingClock::now());
-            ggml_backend_tensor_copy(hc_state_backend,
-                                     prefill_hc_pre_graph.sg.inp_embed);
+            if (prefill_hc_pre_graph.sg.inp_embed->view_src != hc_state_backend) {
+                hc_copy(hc_state_backend, prefill_hc_pre_graph.sg.inp_embed);
+            }
             set_prev_hc_pre(prefill_hc_pre_graph);
             const auto hc_pre_attn_compute_t0 = Ds4TimingClock::now();
-            if (ggml_backend_graph_compute(
-                    backend, prefill_hc_pre_graph.sg.gf) !=
+            if (hc_compute(prefill_hc_pre_graph.sg.gf) !=
                 GGML_STATUS_SUCCESS) {
                 std::fprintf(stderr,
                              "[deepseek4-prefill] batched HC-pre compute failed "
@@ -12213,7 +12323,7 @@ bool deepseek4_step_layer_range(
                 }
                 if (telemetry) telemetry->attn_build_us += ds4_elapsed_us(attn_build_t0, Ds4TimingClock::now());
                 if (attn_in_backend) {
-                    ggml_backend_tensor_copy(attn_in_backend, inp);
+                    hc_copy(attn_in_backend, inp);
                 } else {
                     ggml_backend_tensor_set(inp, cur.data(), 0, sizeof(float) * cur.size());
                 }
@@ -12249,17 +12359,12 @@ bool deepseek4_step_layer_range(
                     return false;
                 }
                 if (hc_state_backend != prefill_hc_post_graph.residual_hc) {
-                    ggml_backend_tensor_copy(
-                        hc_state_backend, prefill_hc_post_graph.residual_hc);
+                    hc_copy(hc_state_backend, prefill_hc_post_graph.residual_hc);
                 }
-                ggml_backend_tensor_copy(
-                    attn_out, prefill_hc_post_graph.block_out);
-                ggml_backend_tensor_copy(
-                    const_cast<ggml_tensor *>(attn_split_backend),
-                    prefill_hc_post_graph.split);
+                hc_copy(attn_out, prefill_hc_post_graph.block_out);
+                hc_copy(attn_split_backend, prefill_hc_post_graph.split);
                 const auto hc_post_attn_t0 = Ds4TimingClock::now();
-                if (ggml_backend_graph_compute(
-                        backend, prefill_hc_post_graph.sg.gf) !=
+                if (hc_compute(prefill_hc_post_graph.sg.gf) !=
                     GGML_STATUS_SUCCESS) {
                     std::fprintf(stderr,
                                  "[deepseek4-prefill] batched HC-post compute "
@@ -12355,7 +12460,8 @@ bool deepseek4_step_layer_range(
                     prefill_hc_pre_graph, backend, w,
                     fused_decode_graph_cache.fn_ffn_f16[(size_t)il],
                     L.hc_ffn_base, hc_lw.ffn.scale_data.data(),
-                    il, /*ffn=*/true, n_tokens, staggered_pre)) {
+                    il, /*ffn=*/true, n_tokens, staggered_pre,
+                    hc_pre_view ? hc_state_backend : nullptr)) {
                 std::fprintf(stderr,
                              "[deepseek4-prefill] batched HC-pre build failed "
                              "layer %d ffn\n", il);
@@ -12363,12 +12469,12 @@ bool deepseek4_step_layer_range(
             }
             if (telemetry) telemetry->hc_pre_build_us += ds4_elapsed_us(
                 hc_pre_ffn_build_t0, Ds4TimingClock::now());
-            ggml_backend_tensor_copy(hc_state_backend,
-                                     prefill_hc_pre_graph.sg.inp_embed);
+            if (prefill_hc_pre_graph.sg.inp_embed->view_src != hc_state_backend) {
+                hc_copy(hc_state_backend, prefill_hc_pre_graph.sg.inp_embed);
+            }
             set_prev_hc_pre(prefill_hc_pre_graph);
             const auto hc_pre_ffn_compute_t0 = Ds4TimingClock::now();
-            if (ggml_backend_graph_compute(
-                    backend, prefill_hc_pre_graph.sg.gf) !=
+            if (hc_compute(prefill_hc_pre_graph.sg.gf) !=
                 GGML_STATUS_SUCCESS) {
                 std::fprintf(stderr,
                              "[deepseek4-prefill] batched HC-pre compute failed "
@@ -12547,12 +12653,17 @@ bool deepseek4_step_layer_range(
                                           : &moe_hybrid->prefill_cold_alloc;
                 }
                 owner_outputs.defer = defer_ffn ? &slot->cold : nullptr;
+                // LUCE_DS4_JOIN_SCRATCH: a device join leaves no host output and
+                // clears the vector it is given; handing it ffn_out_host made the
+                // next scratch.ensure() zero-fill n_embd x n_tokens floats again.
+                static const bool join_scratch = ds4_env_flag("LUCE_DS4_JOIN_SCRATCH");
+                std::vector<float> join_out;
                 const bool ffn_eval_ok = eval_ds4_layer_range_hybrid_ffn(
                         backend, w, L, il, n_tokens,
                         ffn_working.data(), ffn_in_backend,
                         token_ids, hash_routing_tables_range[(size_t)il],
                         *moe_hybrid, expert_runtime, routing_stats,
-                        ffn_out_host, telemetry,
+                        join_scratch && ffn_device_join && !cache.cluster_rt ? join_out : ffn_out_host, telemetry,
                         ffn_device_join ? &owner_outputs : nullptr,
                         kv_start, image_batch ? image_spans : vision::ImageSpanView{},
                         cache.cluster_rt);
@@ -12640,8 +12751,7 @@ bool deepseek4_step_layer_range(
                         ? prefill_moe_hc_post_graph
                         : prefill_hc_post_graph;
                 if (hc_state_backend != hc_post_graph.residual_hc) {
-                    ggml_backend_tensor_copy(
-                        hc_state_backend, hc_post_graph.residual_hc);
+                    hc_copy(hc_state_backend, hc_post_graph.residual_hc);
                 }
                 if (!ffn_device_join) {
                     ggml_backend_tensor_set(
@@ -12649,9 +12759,7 @@ bool deepseek4_step_layer_range(
                         ffn_out_host.data(), 0,
                         sizeof(float) * ffn_out_host.size());
                 }
-                ggml_backend_tensor_copy(
-                    const_cast<ggml_tensor *>(ffn_split_backend),
-                    hc_post_graph.split);
+                hc_copy(ffn_split_backend, hc_post_graph.split);
                 if (ffn_deferred) {
                     Ds4PrefillPipelineSlot & slot = pipe->slots[cache.layer_major_band->graph_slot];
                     slot.pending = true;
@@ -12735,7 +12843,7 @@ bool deepseek4_step_layer_range(
         ggml_context * vctx = ds4_band_view_ctx();
         ggml_tensor * dst = vctx ? ds4_band_residual_view(vctx, *layer_major_band, hc_state_backend) : nullptr;
         if (dst) {
-            ggml_backend_tensor_copy(hc_state_backend, dst);
+            ds4_band_copy(backend, hc_state_backend, dst);
             output_on_device = true;
         }
         if (vctx) ggml_free(vctx);
@@ -12754,6 +12862,9 @@ bool deepseek4_step_layer_range(
         }
     }
 
+    if (async_hc) {
+        ggml_backend_tensor_get(dev_prev_pre, hc_prev_pre.data(), 0, sizeof(float) * hc_prev_pre.size());
+    }
     if (carried_pre) *carried_pre = hc_prev_pre;
 
     // ── Output: HC pre → norm → lm_head (or return hidden state) ────────

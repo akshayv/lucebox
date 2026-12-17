@@ -3927,7 +3927,9 @@ bool eval_moe_hybrid_ffn_batched(
         if (defer) {
             // A queue-only owner of this slot may still have its graph (which
             // reads the staging input and its arena) queued on the cold device.
-            if (async_cold_owner_enabled()) ggml_backend_event_synchronize(defer->done);
+            if (async_cold_owner_enabled()) {
+                ggml_backend_event_synchronize(defer->graph_done ? defer->graph_done : defer->done);
+            }
             deferred = std::make_shared<DeferredCold>();
             ggml_init_params vp{};
             vp.mem_size = 2 * ggml_tensor_overhead();
@@ -3998,10 +4000,11 @@ bool eval_moe_hybrid_ffn_batched(
                 defer->after && defer->after->pending() ? defer->after->future
                                                         : std::shared_future<bool>{};
             ggml_backend_event_t done = defer->done;
+            ggml_backend_event_t graph_done = defer->graph_done;
             const bool queue_only = async_cold_owner_enabled() && p_cold_alloc && defer->alloc;
             ggml_gallocr_t * owner_alloc = queue_only ? defer->alloc : p_cold_alloc;
             defer->future = std::async(std::launch::async,
-                [ctx, st, cold_dst, cold_dst_owner, owner_alloc, eager, n_tok, after, done, queue_only]() {
+                [ctx, st, cold_dst, cold_dst_owner, owner_alloc, eager, n_tok, after, done, graph_done, queue_only]() {
                     if (after.valid() && !after.get()) {
                         ctx->err = "the preceding cold owner failed";
                         return false;
@@ -4017,6 +4020,9 @@ bool eval_moe_hybrid_ffn_batched(
                             /*include_shared=*/false, ctx->partial, &ctx->err,
                             ctx->input, st->cold_backend, cold_dst, cold_dst_owner,
                             owner_alloc, /*input_ready=*/{}, done, queue_only);
+                        // The graph and the pull's cast-done record precede this on
+                        // the cold compute stream.
+                        if (ok && queue_only && graph_done) ggml_backend_event_record(graph_done, st->cold_backend);
                     } catch (...) {
                         ctx->err = "deferred cold owner threw";
                         ok = false;

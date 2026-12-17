@@ -1564,8 +1564,8 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
         const int pass_cap = std::min({
             rem_target,
             std::max(max_rows, 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS),
-            DS4_LAYER_MAJOR_PROMPT_SPAN,
-            dev_rows >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? dev_rows : DS4_LAYER_MAJOR_PROMPT_SPAN,
+            deepseek4_layer_major_prompt_span(),
+            dev_rows >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ? dev_rows : deepseek4_layer_major_prompt_span(),
         });
         const int band_cap = std::min(band_cfg, std::max(DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS, hybrid_prefill_chunk_cap_));
         std::vector<int> bands;
@@ -2301,7 +2301,7 @@ bool DeepSeek4Backend::apply_routing_adjustments() {
 // own host buffers (a layer-major pass keeps its HC state and embeddings,
 // (n_hc + 1) * n_embd floats per token of at most one pass span, on the host).
 static uint64_t ds4_host_reserve_bytes(const DeepSeek4Weights & w, int max_ctx) {
-    const int span = std::min(std::max(0, max_ctx), DS4_LAYER_MAJOR_PROMPT_SPAN);
+    const int span = std::min(std::max(0, max_ctx), deepseek4_layer_major_prompt_span());
     return (5ULL << 30) + (uint64_t) span * (uint64_t) (w.n_hc + 1) * (uint64_t) w.n_embd * sizeof(float);
 }
 
@@ -5039,7 +5039,7 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             while (!rest && i + span < n_total) {
                 const int n = plan_chunk(i + span, pos + span, snapshot_saved);
                 if (!plain_chunk(i + span, n, snapshot_saved)) break;
-                if (!bands.empty() && span + n > DS4_LAYER_MAJOR_PROMPT_SPAN) break;
+                if (!bands.empty() && span + n > deepseek4_layer_major_prompt_span()) break;
                 bands.push_back(n);
                 span += n;
             }

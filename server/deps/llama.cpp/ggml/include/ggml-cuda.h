@@ -200,6 +200,18 @@ GGML_BACKEND_API bool ggml_backend_cuda_copy_tensor_pull(
         ggml_backend_t backend_src, ggml_backend_t backend_dst,
         const struct ggml_tensor * src, struct ggml_tensor * dst,
         ggml_backend_event_t done);
+// Uploads `rows` host rows of `row_bytes` once and writes each row `copies`
+// times, back to back, into the contiguous `dst` on the backend's stream
+// (dst row r = copies x host row r). Returns false when it does not apply.
+GGML_BACKEND_API bool ggml_backend_cuda_set_rows_repeated(
+        ggml_backend_t backend, const void * host, size_t row_bytes, int64_t rows, int copies,
+        struct ggml_tensor * dst);
+// Strided device copy on the backend's stream, ordered with its graphs:
+// `rows` rows of `width` bytes, row r from src->data + src_off + r*src_pitch
+// to dst->data + dst_off + r*dst_pitch. Both tensors on the backend's device.
+GGML_BACKEND_API bool ggml_backend_cuda_copy_2d_async(
+        ggml_backend_t backend, const struct ggml_tensor * src, size_t src_off, size_t src_pitch,
+        struct ggml_tensor * dst, size_t dst_off, size_t dst_pitch, size_t width, int64_t rows);
 
 // conduct allreduce operation between devices
 GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backends, struct ggml_tensor ** tensors, size_t n_backends);

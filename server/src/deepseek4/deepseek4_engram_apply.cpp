@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace luce::common {
@@ -106,6 +107,14 @@ ggml_tensor * deepseek4_build_engram_apply(ggml_context * ctx,
     return ggml_add(ctx, h, ggml_mul(ctx, value_rep, gate));
 }
 
+static bool engram_f16_keys_enabled() {
+    static const bool enabled = [] {
+        const char * v = std::getenv("LUCE_DS4_ENGRAM_F16_KEYS");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
 void DeepSeek4EngramApplyRunner::release() {
     if (alloc_) ggml_gallocr_free(alloc_);
     alloc_ = nullptr;
@@ -143,8 +152,15 @@ bool DeepSeek4EngramApplyRunner::run_chunks(ggml_backend_t backend, const DeepSe
     const int64_t key_width = L.engram_wkv->ne[0];
     const size_t hc_width = (size_t) n_embd * n_hc;
     if (meta_.empty()) meta_.resize(ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false));
-    for (int first = 0; first < n_tokens; first += kMaxTokens) {
-        const int count = std::min(kMaxTokens, n_tokens - first);
+    // LUCE_DS4_ENGRAM_MAX_TOKENS: larger parts amortize the per-part F32
+    // conversion of the F16 projection (the per-token math is unchanged).
+    static const int max_tokens = [] {
+        const char * v = std::getenv("LUCE_DS4_ENGRAM_MAX_TOKENS");
+        const int n = v ? std::atoi(v) : 0;
+        return n > 0 ? n : kMaxTokens;
+    }();
+    for (int first = 0; first < n_tokens; first += max_tokens) {
+        const int count = std::min(max_tokens, n_tokens - first);
         ggml_init_params params{};
         params.mem_size = meta_.size();
         params.mem_buffer = meta_.data();
@@ -155,7 +171,20 @@ bool DeepSeek4EngramApplyRunner::run_chunks(ggml_backend_t backend, const DeepSe
             ? ggml_view_3d(ctx, hc_dev, n_embd, n_hc, count, sizeof(float) * (size_t) n_embd,
                            sizeof(float) * hc_width, (size_t) first * sizeof(float) * hc_width)
             : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, count);
-        ggml_tensor * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, key_width, count);
+        // LUCE_DS4_ENGRAM_F16_KEYS: keys are BF16-rounded on decode; a part whose
+        // keys all survive an F16 round trip runs the projection on F16 operands
+        // with F32 accumulation (the same products and precision as the F32 GEMM).
+        const float * part_keys = keys + (size_t) first * key_width;
+        const size_t n_keys = (size_t) key_width * count;
+        bool f16_keys = false;
+        if (engram_f16_keys_enabled()) {
+            keys_f16_.resize(n_keys);
+            keys_back_.resize(n_keys);
+            ggml_fp32_to_fp16_row(part_keys, (ggml_fp16_t *) keys_f16_.data(), (int64_t) n_keys);
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) keys_f16_.data(), keys_back_.data(), (int64_t) n_keys);
+            f16_keys = std::memcmp(keys_back_.data(), part_keys, sizeof(float) * n_keys) == 0;
+        }
+        ggml_tensor * k = ggml_new_tensor_2d(ctx, f16_keys ? GGML_TYPE_F16 : GGML_TYPE_F32, key_width, count);
         if (!hc_dev) ggml_set_input(h);
         ggml_set_input(k);
         // Image positions in this part: a 0/1 gate mask, built only when needed.
@@ -182,7 +211,11 @@ bool DeepSeek4EngramApplyRunner::run_chunks(ggml_backend_t backend, const DeepSe
             if (!hc_dev) {
                 ggml_backend_tensor_set(h, hc_host + (size_t) first * hc_width, 0, sizeof(float) * hc_width * count);
             }
-            ggml_backend_tensor_set(k, keys + (size_t) first * key_width, 0, sizeof(float) * key_width * count);
+            if (f16_keys) {
+                ggml_backend_tensor_set(k, keys_f16_.data(), 0, sizeof(ggml_fp16_t) * n_keys);
+            } else {
+                ggml_backend_tensor_set(k, part_keys, 0, sizeof(float) * n_keys);
+            }
             if (keep) ggml_backend_tensor_set(keep, keep_values.data(), 0, sizeof(float) * keep_values.size());
             ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
         }

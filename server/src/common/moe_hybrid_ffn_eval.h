@@ -358,6 +358,9 @@ struct MoeDeferredColdJoin {
     // Optional: this slot's own cold arena, so the owner may return before
     // its graph has run (LUCE_MOE_ASYNC_COLD).
     ggml_gallocr_t * alloc = nullptr;
+    // Optional: recorded on the cold device once a queue-only owner's graph
+    // has run (its arena and staging input are free again).
+    ggml_backend_event_t graph_done = nullptr;
     bool pending() const { return future.valid(); }
     bool wait(std::string * err_out);
 };

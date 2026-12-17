@@ -269,6 +269,8 @@ private:
     ggml_gallocr * alloc_ = nullptr;
     ggml_backend * alloc_backend_ = nullptr;
     std::vector<uint8_t> meta_;
+    std::vector<uint16_t> keys_f16_;  // ggml_fp16_t
+    std::vector<float> keys_back_;
 };
 
 }  // namespace luce::common

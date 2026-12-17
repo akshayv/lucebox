@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -56,6 +57,16 @@ inline constexpr int DS4_PIPELINE_MAX_SLOTS = 4;
 // that memory; a longer prompt runs as several passes, each reading the
 // streamed experts once.
 inline constexpr int DS4_LAYER_MAJOR_PROMPT_SPAN = 16384;
+// LUCE_DS4_LAYER_MAJOR_SPAN overrides it (a prompt that just exceeds the span
+// otherwise runs its last band as a pass of its own).
+inline int deepseek4_layer_major_prompt_span() {
+    static const int span = [] {
+        const char * v = std::getenv("LUCE_DS4_LAYER_MAJOR_SPAN");
+        const int n = v ? std::atoi(v) : 0;
+        return n > 0 ? n : DS4_LAYER_MAJOR_PROMPT_SPAN;
+    }();
+    return span;
+}
 // Free device memory a layer-major pass leaves beside its device residual.
 inline constexpr size_t DS4_LAYER_MAJOR_RESIDUAL_HEADROOM = (size_t) 1536 << 20;
 // Chunks of four rows or fewer take the decode-shaped path, not layer-major.
@@ -763,7 +774,7 @@ inline int64_t deepseek4_hc_state_elements(const DeepSeek4Weights & w) {
 inline int deepseek4_index_selection_store_columns(const DeepSeek4Weights & w, int max_ctx) {
     if (!w.shared_index_topk) return 0;
     const int clamped_ctx = std::max(0, max_ctx);
-    const int max_pass = DS4_LAYER_MAJOR_PROMPT_SPAN + std::max(0, w.n_swa);
+    const int max_pass = deepseek4_layer_major_prompt_span() + std::max(0, w.n_swa);
     return std::max(std::min(clamped_ctx, max_pass), DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
 }
 

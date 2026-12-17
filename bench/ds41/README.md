@@ -1,17 +1,27 @@
 # DeepSeek V4.1 Flash: 17K-token prefill on Ryzen AI Max+ 395/495 (192 GB) + Radeon AI PRO R9700
 
-This recipe reproduces about **1,350–1,420 tok/s prefill** on a 17,000-token prompt and **61–69 tok/s decode** for
-DeepSeek V4.1 Flash. Stock Lucebox on the same machine gives 1,250–1,285 tok/s prefill and 61–68 tok/s decode.
+This recipe reproduces about **1,480–1,570 tok/s prefill** on a 17,000-token prompt (about one run in four lands
+near 1,380) and **61–71 tok/s decode** for DeepSeek V4.1 Flash. Stock Lucebox on the same machine gives 1,250–1,285 tok/s prefill and 61–68 tok/s decode.
 All model math is unchanged: weights, activations, routing and router bias are the same as stock Lucebox.
-Only two things differ:
+Only placement and scheduling differ:
 
 - **Which experts sit on the R9700.** The 1,120 experts that fit in the R9700 budget are now the most-routed ones
   (`server/share/deepseek41/placement_r9700_gorgon192_calib.json`). The stock placement sends about 20% of routes
   to the R9700; this one sends about 58%.
 - **Asynchronous cold-expert join** (`LUCE_MOE_ASYNC_COLD=1`). The APU's share of each MoE layer is queued without
   a host sync, and the R9700 pulls the result over PCIe as F32 (a byte-exact copy, no F16 cast).
+- **Fewer host round trips in the layer-major prefill** (all byte-exact copies or the same kernels on the same data):
+  - `LUCE_DS4_ASYNC_BAND_COPY=1`, `LUCE_DS4_ASYNC_HC=1`: the residual copies and hyper-connection graphs are queued
+    on the R9700 stream instead of each ending in a blocking sync, and the staggered pre-mix coefficients stay on
+    the device instead of a download and re-upload per sub-block.
+  - `LUCE_DS4_ENGRAM_DEVICE=1`: the Engram update runs in place on the device residual (no host copy of it).
+  - `LUCE_DS4_ENGRAM_MAX_TOKENS=1920`: one Engram projection per 1,920-row part instead of eight 256-row ones, so
+    the F16 weight is widened to F32 once per part. Each token's products and F32 sums are unchanged.
+  - `LUCE_DS4_EMBED_ONCE=1`: a band's embeddings are uploaded once and copied into the hyper-connection streams on
+    the device, instead of uploading four identical copies over PCIe.
+  - `LUCE_H2D_KERNEL_MAX=8388608`: small host-to-device uploads go through pinned staging and a copy kernel.
 
-Neither change alters what is computed. The only effect is that the hot and cold expert outputs are summed in a
+None of these changes alters what is computed. The only effect is that the hot and cold expert outputs are summed in a
 different order (FP32), the same as any change to the hot/cold split. The 128-token greedy reply on a fresh
 server (step 6) is identical to the baseline.
 
@@ -69,6 +79,8 @@ sudo docker run -d --name luce --network host --ipc host \
   --group-add "$(getent group video | cut -d: -f3)" --group-add "$(getent group render | cut -d: -f3)" \
   --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
   -e LUCE_EXPERT_BUDGET_MB=12000 -e LUCE_MIX_WMMA_BN=64 -e LUCE_MOE_ASYNC_COLD=1 \
+  -e LUCE_DS4_ASYNC_BAND_COPY=1 -e LUCE_DS4_ASYNC_HC=1 -e LUCE_DS4_ENGRAM_DEVICE=1 \
+  -e LUCE_DS4_ENGRAM_MAX_TOKENS=1920 -e LUCE_DS4_EMBED_ONCE=1 -e LUCE_H2D_KERNEL_MAX=8388608 \
   -v $PWD/models:/models:ro -v $PWD/lucebox/server/share/deepseek41:/ds41:ro \
   lucebox-ds41 \
   /src/server/build/luce_server /models/luce_ds41/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf \
@@ -106,7 +118,8 @@ Send this as the **first request** after the server starts:
 python3 lucebox/bench/ds41/ds41_bench.py --src llama.cpp/src --greedy > exact.txt
 ```
 
-Then restart the server as stock Lucebox (step 4 without `-e LUCE_MOE_ASYNC_COLD=1`, and with
+Then restart the server as stock Lucebox (step 4 without any of the `LUCE_MOE_*`/`LUCE_DS4_*`/`LUCE_H2D_*`
+variables, and with
 `--ds4-expert-placement /ds41/placement_r9700_gorgon192_baseline.json`, which is the upstream
 `placement_lucebox.json` with its SSD-streamed experts made APU-resident). Run the same command first again, into
 `baseline.txt`. The two files are identical. Running step 5 on that server gives the baseline numbers.
