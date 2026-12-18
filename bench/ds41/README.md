@@ -81,6 +81,7 @@ sudo docker run -d --name luce --network host --ipc host \
   -e LUCE_EXPERT_BUDGET_MB=12000 -e LUCE_MIX_WMMA_BN=64 -e LUCE_MOE_ASYNC_COLD=1 \
   -e LUCE_DS4_ASYNC_BAND_COPY=1 -e LUCE_DS4_ASYNC_HC=1 -e LUCE_DS4_ENGRAM_DEVICE=1 \
   -e LUCE_DS4_ENGRAM_MAX_TOKENS=1920 -e LUCE_DS4_EMBED_ONCE=1 -e LUCE_H2D_KERNEL_MAX=8388608 \
+  -e LUCE_DS4_SHORT_PROMPT_ROWS=5120 \
   -v $PWD/models:/models:ro -v $PWD/lucebox/server/share/deepseek41:/ds41:ro \
   lucebox-ds41 \
   /src/server/build/luce_server /models/luce_ds41/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf \
@@ -95,6 +96,12 @@ until curl -sf http://127.0.0.1:8216/v1/models >/dev/null; do sleep 5; done
 - `LUCE_EXPERT_BUDGET_MB=12000` caps the R9700 expert pool at 1,120 experts (28 per layer), leaving room for the
   64K prefill buffers.
 - `LUCE_MIX_WMMA_BN=64` sets the cold-expert kernel's tile width on the APU. It changes no math.
+- `LUCE_DS4_SHORT_PROMPT_ROWS=5120` lets a prompt of up to 5,248 tokens prefill as one band instead of a 3,840-row
+  band plus a short one. Each band costs about the same fixed time whatever its size, so a 4,100-token prompt goes
+  from about 790 to about 1,250 tok/s and a 5,200-token one from about 850 to 1,160–1,310. Without it the server
+  allows one band of up to `--chunk` rows (4,096). 5,120 is measured for this command (64K context, 12,000 MiB
+  budget): 5,376 ran out of R9700 memory on the second request. Re-measure it before using it with a larger
+  `--max-ctx`, vision or a bigger expert budget. Long prompts are unaffected.
 - The router-bias file and placement are mounted from the checkout because `.dockerignore` leaves `.bin` files out.
 - Loading takes about 80 seconds.
 

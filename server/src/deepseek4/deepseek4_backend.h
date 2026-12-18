@@ -283,9 +283,9 @@ private:
     // Once a long prompt selects the fragmentation-safe prefill shape, retain
     // it for later requests so the HIP arenas never switch back under load.
     int                            hybrid_prefill_chunk_cap_ = 0;
-    // A prompt ending at or before this runs the whole chunk past the cap
-    // (0: none does).
-    int                            hybrid_short_prompt_end_ = 0;
+    // A prompt ending within this many rows and the replay tail prefills as
+    // one band past the cap (0: none does).
+    int                            hybrid_short_prompt_rows_ = 0;
     // Snapshot slot a restored request started from (-1: fresh prompt);
     // a failed prefill restores it before its one retry.
     int                            prefill_retry_slot_ = -1;

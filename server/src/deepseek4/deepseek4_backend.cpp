@@ -3571,14 +3571,27 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
         }
     }
     int tokens = fit(cfg_.device.gpu, per_token.target, per_token.target_fixed);
-    // A prompt that ends within one chunk and its replay tail is one band
-    // with the context at its shortest: it runs the whole chunk when that
-    // fits there.
-    const int short_end = chunk + w_.n_swa;
-    const HybridPrefillScratch short_token = hybrid_prefill_scratch_per_token(w_, short_end, chunk);
+    // A prompt that ends within one band and its replay tail runs with the
+    // context at its shortest: that band may exceed the cap, up to the most
+    // rows whose scratch fits at that context.
     if (prefill_sizing_extra_free_ == 0) {
-        hybrid_short_prompt_end_ =
-            fit(cfg_.device.gpu, short_token.target, short_token.target_fixed) >= chunk ? short_end : 0;
+        int rows = std::min(chunk, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+        for (int it = 0; it < 4; ++it) {
+            const HybridPrefillScratch s = hybrid_prefill_scratch_per_token(w_, rows + w_.n_swa, rows);
+            const int fits = fit(cfg_.device.gpu, s.target, s.target_fixed);
+            if (fits >= rows) break;
+            rows = fits;
+        }
+        static const int rows_env = [] {
+            const char * v = std::getenv("LUCE_DS4_SHORT_PROMPT_ROWS");
+            return v && *v ? std::atoi(v) : 0;
+        }();
+        if (rows_env > 0) rows = std::min(rows_env, DS4_MAX_LAYER_MAJOR_PREFILL_TOKENS);
+        hybrid_short_prompt_rows_ = rows > tokens ? rows : 0;
+        if (hybrid_short_prompt_rows_ > 0) {
+            std::fprintf(stderr, "[deepseek4] a prompt of up to %d tokens prefills as one band of up to %d\n",
+                         rows + w_.n_swa, rows);
+        }
     }
     if (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu) {
         size_t free_b = 0, total_b = 0;
@@ -4871,13 +4884,16 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     const bool bound_hybrid_scratch =
         moe_hybrid_ && hybrid_batch_supported &&
         cache_.prefill_mode != PrefillAttentionMode::Exact;
-    const bool short_prompt = !images && kv_offset + n_total <= hybrid_short_prompt_end_;
+    const bool short_prompt = !images && hybrid_short_prompt_rows_ > 0 &&
+        kv_offset + n_total <= hybrid_short_prompt_rows_ + w_.n_swa;
     const int chunk = bound_hybrid_scratch
-        ? deepseek4_hybrid_prefill_chunk_tokens(
-              base_chunk, kv_offset + n_total,
-              short_prompt ? 0 : hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_)
+        ? short_prompt
+            ? std::min(hybrid_short_prompt_rows_, layer_major_cap)
+            : deepseek4_hybrid_prefill_chunk_tokens(
+                  base_chunk, kv_offset + n_total,
+                  hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_)
         : base_chunk;
-    if (chunk < base_chunk) {
+    if (chunk < base_chunk && !short_prompt) {
         hybrid_prefill_chunk_cap_ = hybrid_prefill_chunk_cap_ > 0
             ? std::min(hybrid_prefill_chunk_cap_, chunk)
             : chunk;
