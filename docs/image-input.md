@@ -142,10 +142,14 @@ Decoder pixel and aspect limits also apply. A model's image marker cannot be sup
 as ordinary text.
 
 The server expands image markers after final rendering and tokenization, and
-the expanded image tokens count toward context and usage. Image requests
-bypass the token-keyed prefix, disk and agent-turn caches and prompt
-compression: tokens alone do not identify an image. Image requests decode
-with the model's drafter like text requests.
+the expanded image tokens count toward context and usage. Tokens alone do not
+identify an image, so image requests bypass the disk and agent-turn caches and
+prompt compression. On DeepSeek V4/V4.1's single-sequence path they use the RAM
+prefix cache, keyed by each image's bytes: a conversation that carries an
+earlier screenshot restores its previous turn and prefills only the new
+messages, and a different image never matches. Other backends bypass the
+prefix cache for image requests. Image requests decode with the model's
+drafter like text requests.
 
 Layer or tensor splitting across GPUs, remote target shards and upstream
 forwarding do not support images. Qwen3.5 / Qwen3.8 serve images with

@@ -225,6 +225,7 @@ private:
         std::vector<float> spec_feat_window;
         std::vector<int32_t> tokens;
         bool has_tokens = false;
+        bool has_images = false;
         uint64_t gen = 0;
         bool used = false;
     };
