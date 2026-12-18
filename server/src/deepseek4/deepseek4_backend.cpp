@@ -4884,11 +4884,13 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     const bool bound_hybrid_scratch =
         moe_hybrid_ && hybrid_batch_supported &&
         cache_.prefill_mode != PrefillAttentionMode::Exact;
+    // With vision loaded, a text prompt that is one band runs it whole: only
+    // the long prompts' bands need the vision bound's memory.
     const bool short_prompt = !images && hybrid_short_prompt_rows_ > 0 &&
         kv_offset + n_total <= hybrid_short_prompt_rows_ + w_.n_swa;
     const int chunk = bound_hybrid_scratch
         ? short_prompt
-            ? std::min(hybrid_short_prompt_rows_, layer_major_cap)
+            ? hybrid_short_prompt_rows_
             : deepseek4_hybrid_prefill_chunk_tokens(
                   base_chunk, kv_offset + n_total,
                   hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_)
