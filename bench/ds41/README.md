@@ -3,13 +3,15 @@
 One server, text and image input, served one request at a time. Measured on the machine below with the commands in
 this file:
 
-| Workload | Text only | With vision (`--mmproj`) |
+| Workload | Recipe below: vision, `--max-ctx 131072` | Text only, `--max-ctx 65536` |
 |---|---|---|
-| 4,100-token prompt, prefill | 1,190–1,290 tok/s (3.2–3.4 s) | 1,240–1,270 tok/s (3.2–3.3 s) |
-| 17,000-token prompt, prefill | 1,470–1,550 tok/s (about one run in four lands near 1,380) | 1,130–1,230 tok/s |
-| Decode | 61–71 tok/s | 64–69 tok/s |
-| Agent conversation: 9K tokens of code, then a screenshot turn | | 2.6 s to first token |
-| Text follow-ups after the screenshot (image stays in the history) | | 0.7–1.1 s to first token |
+| 4,100-token prompt, prefill | 1,140–1,160 tok/s (3.6 s) | 1,190–1,290 tok/s (3.2–3.4 s) |
+| 17,000-token prompt, prefill | 1,135–1,145 tok/s (15 s) | 1,470–1,550 tok/s (about one run in four lands near 1,380) |
+| 38,900-token prompt, prefill | 1,125 tok/s (35 s) | |
+| 86,100-token prompt, prefill | 1,104 tok/s (78 s) | |
+| Decode | 60–66 tok/s | 61–71 tok/s |
+| Agent conversation: 9K tokens of code, then a screenshot turn | 2.8 s to first token | |
+| Text follow-ups after the screenshot (image stays in the history) | 0.7–1.1 s to first token | |
 
 Stock Lucebox on the same machine gives 1,250–1,285 tok/s prefill on the 17K prompt and 61–68 tok/s decode; the
 previous version of this recipe gave about 790 tok/s on the 4,100-token prompt. All model math is unchanged: weights, activations, routing and router
@@ -109,7 +111,7 @@ sudo docker run -d --name luce --network host --ipc host \
   -v $PWD/models:/models:ro -v $PWD/lucebox/server/share/deepseek41:/ds41:ro \
   lucebox-ds41 \
   /src/server/build/luce_server /models/luce_ds41/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf \
-    --host 127.0.0.1 --port 8216 --profile ds41-r9700-gorgon --max-ctx 65536 --chunk 4096 \
+    --host 127.0.0.1 --port 8216 --profile ds41-r9700-gorgon --max-ctx 131072 --chunk 4096 \
     --ds4-expert-placement /ds41/placement_r9700_gorgon192_calib.json \
     --ds4-router-bias /ds41/router_bias_lucebox_40x384_f32.bin \
     --draft /models/luce_ds41/DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf \
@@ -120,9 +122,10 @@ until curl -sf http://127.0.0.1:8216/v1/models >/dev/null; do sleep 5; done
 > **Image input: `--mmproj`.** The last flag loads the vision projector, which is what lets the server accept
 > images (OpenAI-style `image_url` parts in a message). It is the only difference between the text-only and the
 > vision setup. Leave it out for text only: without it the server rejects image requests, and long text prompts
-> prefill faster (17K: about 1,500 tok/s instead of about 1,180), because the projector takes about 3 GB of R9700
-> memory (0.9 GB of weights plus 2 GB reserved for encoding images) and with it loaded, prompts longer than one band
-> prefill in 1,024-token chunks. Prompts up to 4,224 tokens and decode run at the same speed either way.
+> prefill faster (17K at `--max-ctx 65536`: about 1,500 tok/s instead of about 1,180), because the projector takes
+> about 3 GB of R9700 memory (0.9 GB of weights plus 2 GB reserved for encoding images) and with it loaded, prompts
+> longer than one band prefill in 1,024-token chunks. At the same `--max-ctx`, prompts up to 4,224 tokens and decode
+> run at the same speed either way.
 
 - `drop_caches` first: the model loads through the page cache, and without the drop the APU can run out of GTT.
 - `LUCE_EXPERT_BUDGET_MB=12000` caps the R9700 expert pool at 1,120 experts (28 per layer), leaving room for the
@@ -130,13 +133,14 @@ until curl -sf http://127.0.0.1:8216/v1/models >/dev/null; do sleep 5; done
 - `--ds4-router-bias` is part of the model, not a tuning setting: leaving it out changes routing.
 - `--draft` loads the DSpark drafter, which gives the 61–71 tok/s decode (speculative decoding).
 - `LUCE_MIX_WMMA_BN=64` sets the cold-expert kernel's tile width on the APU. It changes no math.
-- `--max-ctx` sizes the KV cache and prefill buffers on the R9700 up front. Use the smallest value the sessions
-  reach. Without vision, `--max-ctx 262144` cut the prefill band cap from 3,840 rows to 1,344 (4,100-token prompts
-  still ran at 1,140–1,200 tok/s; longer prompts were not measured); with vision, contexts above 64K are not
-  measured yet.
+- `--max-ctx 131072` sizes the KV cache and prefill buffers on the R9700 up front, and covers agent sessions of up
+  to 128K tokens. A smaller value leaves more room for prefill: with vision, `--max-ctx 65536` measured 4,100-token
+  prompts at 1,240–1,270 tok/s (about 8% faster) and 17K the same. `--max-ctx 204800` does not fit with vision and
+  the drafter: the R9700 runs out of memory, only 360 experts are placed on it and the drafter fails to load.
+  Without vision, `--max-ctx 262144` cut the prefill band cap from 3,840 rows to 1,344.
 - The router-bias file and placement are mounted from the checkout because `.dockerignore` leaves `.bin` files out.
-- The load log shows `a prompt of up to 4224 tokens prefills as one band` and `batched prefill chunk 4096 -> 3264`
-  (vision) or `-> 3840` (text only). Loading takes about 80 seconds.
+- The load log shows `a prompt of up to 4224 tokens prefills as one band` and `batched prefill chunk 4096 -> 2176`
+  (vision at 128K) or `-> 3840` (text only at 64K). Loading takes about 80 seconds.
 
 Do not add these; each was measured slower or unsafe here:
 
@@ -170,8 +174,8 @@ What still varies:
 
 - The first image turn of a new conversation prefills its whole prompt on the image path (about 400 tok/s); only
   later turns reuse the cache.
-- Prefill slows past 32K tokens, where chunks shrink to 1,024 for memory, so a long prompt prefilled from scratch
-  runs well below the 17K numbers.
+- Long prompts prefilled from scratch hold about 1,100 tok/s up to 86K tokens (measured); beyond that is not
+  measured.
 
 ## 6. Check the output is unchanged
 
