@@ -1,9 +1,19 @@
-# DeepSeek V4.1 Flash: 17K-token prefill on Ryzen AI Max+ 395/495 (192 GB) + Radeon AI PRO R9700
+# DeepSeek V4.1 Flash on Ryzen AI Max+ 395/495 (192 GB) + Radeon AI PRO R9700
 
-This recipe reproduces about **1,480–1,570 tok/s prefill** on a 17,000-token prompt (about one run in four lands
-near 1,380) and **61–71 tok/s decode** for DeepSeek V4.1 Flash. Stock Lucebox on the same machine gives 1,250–1,285 tok/s prefill and 61–68 tok/s decode.
-All model math is unchanged: weights, activations, routing and router bias are the same as stock Lucebox.
-Only placement and scheduling differ:
+One server, text and image input, served one request at a time. Measured on the machine below with the commands in
+this file:
+
+| Workload | Text only | With vision (`--mmproj`) |
+|---|---|---|
+| 4,100-token prompt, prefill | 1,190–1,290 tok/s (3.2–3.4 s) | 1,240–1,270 tok/s (3.2–3.3 s) |
+| 17,000-token prompt, prefill | 1,470–1,550 tok/s (about one run in four lands near 1,380) | 1,130–1,230 tok/s |
+| Decode | 61–71 tok/s | 64–69 tok/s |
+| Agent conversation: 9K tokens of code, then a screenshot turn | | 2.6 s to first token |
+| Text follow-ups after the screenshot (image stays in the history) | | 0.7–1.1 s to first token |
+
+Stock Lucebox on the same machine gives 1,250–1,285 tok/s prefill on the 17K prompt and 61–68 tok/s decode; the
+previous version of this recipe gave about 790 tok/s on the 4,100-token prompt. All model math is unchanged: weights, activations, routing and router
+bias are the same as stock Lucebox. Only placement and scheduling differ:
 
 - **Which experts sit on the R9700.** The 1,120 experts that fit in the R9700 budget are now the most-routed ones
   (`server/share/deepseek41/placement_r9700_gorgon192_calib.json`). The stock placement sends about 20% of routes
@@ -20,9 +30,15 @@ Only placement and scheduling differ:
   - `LUCE_DS4_EMBED_ONCE=1`: a band's embeddings are uploaded once and copied into the hyper-connection streams on
     the device, instead of uploading four identical copies over PCIe.
   - `LUCE_H2D_KERNEL_MAX=8388608`: small host-to-device uploads go through pinned staging and a copy kernel.
+- **Prompts up to 4,224 tokens prefill as one band** (server change on this branch). Before, a 4,100-token prompt
+  ran as a full band plus a short one, and each band costs about the same fixed time, so it took about 5.2 s.
+- **Image conversations reuse the prefix cache** (server change on this branch). Before, once an image was in the
+  history, every request rebuilt the whole context on the slow image path (about 23 s per turn at 9K tokens). Now a
+  turn prefills only its new tokens. The cache key includes a hash of each image's bytes, so a conversation with a
+  different image never reuses the other's cache past that image.
 
-None of these changes alters what is computed. The only effect is that the hot and cold expert outputs are summed in a
-different order (FP32), the same as any change to the hot/cold split. The 128-token greedy reply on a fresh
+None of these changes alters what is computed. The only effect is that sums are taken in a different order (FP32),
+the same as any change to the hot/cold split or to where prefill bands start. The 128-token greedy reply on a fresh
 server (step 6) is identical to the baseline.
 
 ## Hardware and software
@@ -31,26 +47,32 @@ server (step 6) is identical to the baseline.
 - GTT raised to 170 GiB: `options ttm pages_limit=44564480` in `/etc/modprobe.d/ttm.conf` (needs a reboot).
   All 15,360 experts are resident (R9700 + APU); nothing streams from the SSD.
 - ROCm 10.2 container (`rocm/dev-ubuntu-26.04:10.2.0-full`), Docker
-- Lucebox at `01d9030f` plus the commit on this branch (`ds41-gorgon-exact` at github.com/akshayv/lucebox)
+- Lucebox at `01d9030f` plus the commits on this branch (`ds41-gorgon-exact` at github.com/akshayv/lucebox)
 - About 390 GB free disk for the model
 
-## 1. Download the model (~388 GB)
+## 1. Download the model (~389 GB)
 
-Hugging Face repo `Lucebox/DeepSeek-V4.1-Flash-1017-ROCMFP-GGUF`, revision `ba58445f0818edfc69e680390bc9b4873af8a621`:
+Hugging Face repo `Lucebox/DeepSeek-V4.1-Flash-1017-ROCMFP-GGUF`. The model and drafter at revision
+`ba58445f0818edfc69e680390bc9b4873af8a621`; the vision projector (970 MB, only needed for image input) from `main`:
 
 ```bash
 REV=ba58445f0818edfc69e680390bc9b4873af8a621
+HF=https://huggingface.co/Lucebox/DeepSeek-V4.1-Flash-1017-ROCMFP-GGUF/resolve
 mkdir -p models/luce_ds41
 for f in DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf; do
-  aria2c -c -x 16 -s 16 -k 64M -d models/luce_ds41 -o "$f" \
-    "https://huggingface.co/Lucebox/DeepSeek-V4.1-Flash-1017-ROCMFP-GGUF/resolve/$REV/$f"
+  aria2c -c -x 16 -s 16 -k 64M -d models/luce_ds41 -o "$f" "$HF/$REV/$f"
 done
+aria2c -c -x 16 -s 16 -d models/luce_ds41 -o DeepSeek-V4.1-Flash-1017-mmproj-BF16.gguf \
+  "$HF/main/DeepSeek-V4.1-Flash-1017-mmproj-BF16.gguf"
 cd models/luce_ds41 && sha256sum -c - <<'EOF'
 c03003320f143ec88a4bec0b98afd097921281410e7b0964396a024e392ffb92  DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf
 fa71f5455ec1405dac5fb6938b5af5102c9724ac50fcacf8ad5dd1aed367edaa  DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf
+c920e675b4024bfe3ddeb1c3a6f6549010cc6d6a388fdb635c5ca91e6b74e53b  DeepSeek-V4.1-Flash-1017-mmproj-BF16.gguf
 EOF
 cd ../..
 ```
+
+The projector must be the 1017 one: the server refuses a projector from another checkpoint.
 
 ## 2. Build the image
 
@@ -59,9 +81,12 @@ git clone -b ds41-gorgon-exact https://github.com/akshayv/lucebox.git
 sudo docker build -f lucebox/Dockerfile.rocm10.2 -t lucebox-ds41 lucebox
 ```
 
+If you built the image from an earlier version of this recipe, `git -C lucebox pull` and rebuild: the 4K and image
+cache fixes are in the server.
+
 ## 3. Get the benchmark text
 
-The prompt is the first 56,000 characters of llama.cpp's `src/` folder at a fixed commit:
+The prompts are the first characters of llama.cpp's `src/` folder at a fixed commit:
 
 ```bash
 git init -q llama.cpp && git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git \
@@ -81,45 +106,76 @@ sudo docker run -d --name luce --network host --ipc host \
   -e LUCE_EXPERT_BUDGET_MB=12000 -e LUCE_MIX_WMMA_BN=64 -e LUCE_MOE_ASYNC_COLD=1 \
   -e LUCE_DS4_ASYNC_BAND_COPY=1 -e LUCE_DS4_ASYNC_HC=1 -e LUCE_DS4_ENGRAM_DEVICE=1 \
   -e LUCE_DS4_ENGRAM_MAX_TOKENS=1920 -e LUCE_DS4_EMBED_ONCE=1 -e LUCE_H2D_KERNEL_MAX=8388608 \
-  -e LUCE_DS4_SHORT_PROMPT_ROWS=5120 \
   -v $PWD/models:/models:ro -v $PWD/lucebox/server/share/deepseek41:/ds41:ro \
   lucebox-ds41 \
   /src/server/build/luce_server /models/luce_ds41/DeepSeek-V4.1-Flash-1017-ROCMFP2S-IM1017.gguf \
     --host 127.0.0.1 --port 8216 --profile ds41-r9700-gorgon --max-ctx 65536 --chunk 4096 \
     --ds4-expert-placement /ds41/placement_r9700_gorgon192_calib.json \
     --ds4-router-bias /ds41/router_bias_lucebox_40x384_f32.bin \
-    --draft /models/luce_ds41/DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf
+    --draft /models/luce_ds41/DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf \
+    --mmproj /models/luce_ds41/DeepSeek-V4.1-Flash-1017-mmproj-BF16.gguf
 until curl -sf http://127.0.0.1:8216/v1/models >/dev/null; do sleep 5; done
 ```
 
+> **Image input: `--mmproj`.** The last flag loads the vision projector, which is what lets the server accept
+> images (OpenAI-style `image_url` parts in a message). It is the only difference between the text-only and the
+> vision setup. Leave it out for text only: without it the server rejects image requests, and long text prompts
+> prefill faster (17K: about 1,500 tok/s instead of about 1,180), because the projector takes about 3 GB of R9700
+> memory (0.9 GB of weights plus 2 GB reserved for encoding images) and with it loaded, prompts longer than one band
+> prefill in 1,024-token chunks. Prompts up to 4,224 tokens and decode run at the same speed either way.
+
 - `drop_caches` first: the model loads through the page cache, and without the drop the APU can run out of GTT.
 - `LUCE_EXPERT_BUDGET_MB=12000` caps the R9700 expert pool at 1,120 experts (28 per layer), leaving room for the
-  64K prefill buffers.
+  prefill buffers. It is the largest single setting: a lower budget frees R9700 memory but slows long prompts.
+- `--ds4-router-bias` is part of the model, not a tuning setting: leaving it out changes routing.
+- `--draft` loads the DSpark drafter, which gives the 61–71 tok/s decode (speculative decoding).
 - `LUCE_MIX_WMMA_BN=64` sets the cold-expert kernel's tile width on the APU. It changes no math.
-- `LUCE_DS4_SHORT_PROMPT_ROWS=5120` lets a prompt of up to 5,248 tokens prefill as one band instead of a 3,840-row
-  band plus a short one. Each band costs about the same fixed time whatever its size, so a 4,100-token prompt goes
-  from about 790 to about 1,250 tok/s and a 5,200-token one from about 850 to 1,160–1,310. Without it the server
-  allows one band of up to `--chunk` rows (4,096). 5,120 is measured for this command (64K context, 12,000 MiB
-  budget): 5,376 ran out of R9700 memory on the second request. Re-measure it before using it with a larger
-  `--max-ctx`, vision or a bigger expert budget. Long prompts are unaffected.
+- `--max-ctx` sizes the KV cache and prefill buffers on the R9700 up front. Use the smallest value the sessions
+  reach. Without vision, `--max-ctx 262144` cut the prefill band cap from 3,840 rows to 1,344 (4,100-token prompts
+  still ran at 1,140–1,200 tok/s; longer prompts were not measured); with vision, contexts above 64K are not
+  measured yet.
 - The router-bias file and placement are mounted from the checkout because `.dockerignore` leaves `.bin` files out.
-- Loading takes about 80 seconds.
+- The load log shows `a prompt of up to 4224 tokens prefills as one band` and `batched prefill chunk 4096 -> 3264`
+  (vision) or `-> 3840` (text only). Loading takes about 80 seconds.
+
+Do not add these; each was measured slower or unsafe here:
+
+- `LUCE_DS4_LONG_CONTEXT_CHUNK=2048`: halves the chunk for prompts past 4,096 tokens. The profile default is 4,096.
+- `LUCE_DS4_PREFILL_PIPELINE`: leave it unset; the profile already sets 2.
+- `--paged-attention --max-concurrency N`: concurrent serving runs without the drafter, without this recipe's
+  prefill path and without the image cache. Without it, requests sent at the same time are served one after the
+  other, with or without vision: with two 4,100-token requests, both prefill at about 1,240 tok/s, and the second
+  waits for the first (3.3 s and 8.0 s to first token).
+- `LUCE_DS4_SHORT_PROMPT_ROWS=5120` is for text only: it extends the one-band prompt to 5,248 tokens (5,200 tokens at
+  1,160–1,310 tok/s instead of about 850). 5,376 ran out of R9700 memory, and with `--mmproj` it is untested.
 
 ## 5. Benchmark
 
 ```bash
-python3 lucebox/bench/ds41/ds41_bench.py --src llama.cpp/src
-python3 lucebox/bench/ds41/ds41_bench.py --src llama.cpp/src
+python3 lucebox/bench/ds41/ds41_bench.py --src llama.cpp/src --chars 14950   # about 4,100 tokens
+python3 lucebox/bench/ds41/ds41_bench.py --src llama.cpp/src                 # about 17,000 tokens
+python3 lucebox/bench/ds41/ds41_image_cache_test.py --src llama.cpp/src      # image conversation (needs --mmproj)
 ```
 
-Each run sends a warm-up request (about 3,300 tokens), then one 17,000-token request with a unique first line, so
-nothing comes from the prefix cache. It prints e.g. `in=17009 ttft=12.21s prefill=1392 tok/s decode=67.7 tok/s`.
+Each `ds41_bench.py` run sends a warm-up request (about 3,300 tokens), then one request with a unique first line,
+so nothing comes from the prefix cache. It prints e.g. `in=17009 ttft=12.21s prefill=1392 tok/s decode=67.7 tok/s`.
 Prefill is prompt tokens divided by time to first token, measured on the client. Decode is the rate over the next
 31 tokens, with speculative decoding from the drafter.
 
+`ds41_image_cache_test.py` sends a 9K-token code prompt, then a turn with a chart screenshot, two text follow-ups,
+and the same follow-up with a different screenshot. Expect about 9 s, 2.6 s, 1.1 s, 0.7 s and 3.2 s to first token;
+the server log's `chat CACHE ... prefix_len=` lines show how much each turn reused.
+
+What still varies:
+
+- The first image turn of a new conversation prefills its whole prompt on the image path (about 400 tok/s); only
+  later turns reuse the cache.
+- Prefill slows past 32K tokens, where chunks shrink to 1,024 for memory, so a long prompt prefilled from scratch
+  runs well below the 17K numbers.
+
 ## 6. Check the output is unchanged
 
-Send this as the **first request** after the server starts:
+Start the server from step 4 without the `--mmproj` line, and send this as the **first request**:
 
 ```bash
 python3 lucebox/bench/ds41/ds41_bench.py --src llama.cpp/src --greedy > exact.txt
