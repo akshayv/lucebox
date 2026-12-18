@@ -286,6 +286,9 @@ private:
     // A prompt ending within this many rows and the replay tail prefills as
     // one band past the cap (0: none does).
     int                            hybrid_short_prompt_rows_ = 0;
+    // The text parts of an image prompt prefill without bounded replay, as
+    // its image parts do.
+    bool                           prefill_replay_off_ = false;
     // Snapshot slot a restored request started from (-1: fresh prompt);
     // a failed prefill restores it before its one retry.
     int                            prefill_retry_slot_ = -1;

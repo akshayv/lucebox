@@ -12,6 +12,7 @@ this file:
 | Decode | 60–66 tok/s | 61–71 tok/s |
 | Agent conversation: 9K tokens of code, then a screenshot turn | 2.8 s to first token | |
 | Text follow-ups after the screenshot (image stays in the history) | 0.7–1.1 s to first token | |
+| New conversation: screenshot first, then 9K tokens of code | 16.9 s to first token (was 22.7 s) | |
 
 Stock Lucebox on the same machine gives 1,250–1,285 tok/s prefill on the 17K prompt and 61–68 tok/s decode; the
 previous version of this recipe gave about 790 tok/s on the 4,100-token prompt. All model math is unchanged: weights, activations, routing and router
@@ -38,6 +39,12 @@ bias are the same as stock Lucebox. Only placement and scheduling differ:
   history, every request rebuilt the whole context on the slow image path (about 23 s per turn at 9K tokens). Now a
   turn prefills only its new tokens. The cache key includes a hash of each image's bytes, so a conversation with a
   different image never reuses the other's cache past that image.
+- **Only the image itself runs on the image path** (server change on this branch). Before, any prefill containing
+  an image ran entirely on the image path, in chunks of at most 1,024 tokens that each go through all 40 layers
+  before the next starts (about 400 tok/s). Now the text before and after each image runs on the layer-major path
+  and only the image's own tokens run on the image path. Image prompts still send every row through all 40 layers
+  (bounded replay stays off, as in stock Lucebox), so this text runs at about 550 tok/s, not the 1,100 of a text
+  prompt. `LUCE_DS4_IMAGE_SPLIT_PREFILL=0` restores the old behaviour.
 
 None of these changes alters what is computed. The only effect is that sums are taken in a different order (FP32),
 the same as any change to the hot/cold split or to where prefill bands start. The 128-token greedy reply on a fresh
@@ -167,13 +174,14 @@ Prefill is prompt tokens divided by time to first token, measured on the client.
 31 tokens, with speculative decoding from the drafter.
 
 `ds41_image_cache_test.py` sends a 9K-token code prompt, then a turn with a chart screenshot, two text follow-ups,
-and the same follow-up with a different screenshot. Expect about 9 s, 2.6 s, 1.1 s, 0.7 s and 3.2 s to first token;
-the server log's `chat CACHE ... prefix_len=` lines show how much each turn reused.
+and the same follow-up with a different screenshot, then a new conversation that opens with the screenshot followed
+by the code. Expect about 9.7 s, 2.8 s, 1.1 s, 0.7 s, 3.5 s and 17 s to first token; the server log's
+`chat CACHE ... prefix_len=` lines show how much each turn reused.
 
 What still varies:
 
-- The first image turn of a new conversation prefills its whole prompt on the image path (about 400 tok/s); only
-  later turns reuse the cache.
+- A new conversation with an image prefills its text at about 550 tok/s (every row through all 40 layers, as image
+  prompts always have); only later turns reuse the cache.
 - Long prompts prefilled from scratch hold about 1,100 tok/s up to 86K tokens (measured); beyond that is not
   measured.
 

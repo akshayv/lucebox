@@ -99,10 +99,10 @@ private:
             }
         }
     }
-    // `tokens` is the prompt from `offset` on.
+    // `tokens` is the prompt from `offset` on, or a leading part of it.
     bool matches_suffix(const std::vector<int32_t> & tokens, size_t offset) const {
         return offset <= prepared_.tokens.size() &&
-               tokens.size() == prepared_.tokens.size() - offset &&
+               tokens.size() <= prepared_.tokens.size() - offset &&
                std::equal(tokens.begin(), tokens.end(), prepared_.tokens.begin() + (ptrdiff_t) offset);
     }
     bool has_image_from(uint64_t position) const {
@@ -5011,7 +5011,7 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
                          replay_cut, w_.n_swa, w_.n_layer);
         }
     }
-    const bool replay = bounded_replay_runs(images != nullptr) &&
+    const bool replay = bounded_replay_runs(images != nullptr || prefill_replay_off_) &&
         replay_from >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS &&
         !(save_snapshot && snap_pos < kv_offset + n_total);
     DeepSeek4LayerMajorTail replay_tail;
@@ -5704,7 +5704,49 @@ GenerateResult DeepSeek4Backend::generate_from_state(
     const int prompt_end = (int) req.prompt.size();
     const bool split_at_snapshot = bounded_replay_runs(prefill_images != nullptr) && req.snap_slot >= 0 &&
         req.snap_pos > kv_offset && req.snap_pos < prompt_end;
+    // An image prompt on the layer-range hybrid's dense prefill runs its text
+    // on the layer-major path and only each image block on the image path:
+    // text rows see an image only through the KV it leaves, and its routing
+    // bias, attention mask and Engram gate apply to its own rows. Bounded
+    // replay stays off throughout, as on the image path.
+    static const bool image_split_env = [] {
+        const char * v = std::getenv("LUCE_DS4_IMAGE_SPLIT_PREFILL");
+        return !(v && *v == '0');
+    }();
+    const bool image_split = prefill_images && image_split_env && moe_hybrid_ &&
+        (expert_runtime_.compute || expert_backend_) &&
+        cache_.prefill_mode == PrefillAttentionMode::Dense;
+    const auto run_image_split = [&]() {
+        struct ReplayOff {
+            bool & flag;
+            explicit ReplayOff(bool & f) : flag(f) { flag = true; }
+            ~ReplayOff() { flag = false; }
+        } replay_off{prefill_replay_off_};
+        const auto run = [&](int begin, int end, const DeepSeek4ImagePrompt * imgs) {
+            const std::vector<int32_t> part(req.prompt.begin() + begin, req.prompt.begin() + end);
+            const bool snap_here = req.snap_slot >= 0 && req.snap_pos > begin && req.snap_pos <= end;
+            return do_prefill(part, out_io, begin, snap_here ? req.snap_slot : -1,
+                              snap_here ? req.snap_pos : 0, imgs, /*prefix_tokens=*/0,
+                              req.restore_points);
+        };
+        int at = kv_offset;
+        const vision::ImageSpanView spans = prefill_images->spans();
+        for (size_t i = 0; i < spans.size && at < prompt_end; ++i) {
+            const int begin = (int) spans.data[i].block_begin;
+            const int end = (int) spans.data[i].block_end;
+            if (end <= at) continue;
+            if (begin > at) {
+                const int done = run(at, begin, nullptr);
+                if (done != begin) return done;
+            }
+            const int done = run(begin, end, prefill_images);
+            if (done != end) return done;
+            at = end;
+        }
+        return at < prompt_end ? run(at, prompt_end, nullptr) : at;
+    };
     const auto run_prefill = [&]() {
+        if (image_split) return run_image_split();
         if (split_at_snapshot) {
             const std::vector<int32_t> head(req.prompt.begin() + kv_offset,
                                             req.prompt.begin() + req.snap_pos);

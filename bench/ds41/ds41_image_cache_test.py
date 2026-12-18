@@ -7,6 +7,7 @@ the prefix cache, and is the reuse image-exact?
   turn 3  + reply + a text follow-up (image A in history)    should restore turn 2 and prefill only the new text
   turn 4  + reply + another text follow-up                   should restore turn 3
   turn 3b turn 3 with image B in place of image A            must not restore turn 2/3 past the image
+  turn 5  a new conversation: image B first, then the code   the whole prompt after the image is new
 
 Prints time to first token per turn; the server log's "chat CACHE ... prefix_len=" lines show what was reused.
 """
@@ -99,6 +100,11 @@ turns = [
     ("3", [system, u1, r1, with_image(img_a), r2, u3]),
     ("4", [system, u1, r1, with_image(img_a), r2, u3, r3, u4]),
     ("3b", [system, u1, r1, with_image(img_b), r2, u3]),
+    # A new conversation that opens with the screenshot, the code after it.
+    ("5", [{"role": "system", "content": f"You are a coding agent (session {a.tag}-5). Answer briefly."},
+           {"role": "user", "content": [
+               {"type": "image_url", "image_url": {"url": img_b}},
+               {"type": "text", "text": "Which quarter is highest in the chart? Then: " + u1["content"]}]}]),
 ]
 only = set(x for x in a.only.split(",") if x)
 results = {}
