@@ -3571,6 +3571,15 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
         }
     }
     int tokens = fit(cfg_.device.gpu, per_token.target, per_token.target_fixed);
+    // A prompt that ends within one chunk and its replay tail is one band
+    // with the context at its shortest: it runs the whole chunk when that
+    // fits there.
+    const int short_end = chunk + w_.n_swa;
+    const HybridPrefillScratch short_token = hybrid_prefill_scratch_per_token(w_, short_end, chunk);
+    if (prefill_sizing_extra_free_ == 0) {
+        hybrid_short_prompt_end_ =
+            fit(cfg_.device.gpu, short_token.target, short_token.target_fixed) >= chunk ? short_end : 0;
+    }
     if (stream_cache_device_ >= 0 && stream_cache_device_ != cfg_.device.gpu) {
         size_t free_b = 0, total_b = 0;
         ggml_backend_cuda_get_device_room(stream_cache_device_, &free_b, &total_b);
@@ -4862,10 +4871,11 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
     const bool bound_hybrid_scratch =
         moe_hybrid_ && hybrid_batch_supported &&
         cache_.prefill_mode != PrefillAttentionMode::Exact;
+    const bool short_prompt = !images && kv_offset + n_total <= hybrid_short_prompt_end_;
     const int chunk = bound_hybrid_scratch
         ? deepseek4_hybrid_prefill_chunk_tokens(
               base_chunk, kv_offset + n_total,
-              hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_)
+              short_prompt ? 0 : hybrid_prefill_chunk_cap_, hybrid_long_context_chunk_)
         : base_chunk;
     if (chunk < base_chunk) {
         hybrid_prefill_chunk_cap_ = hybrid_prefill_chunk_cap_ > 0
